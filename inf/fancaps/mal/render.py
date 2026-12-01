@@ -195,7 +195,7 @@ def render_root(tables: Tables, index: Index, meta: dict) -> str:
     lines += [
         f'| **total** | **{s["shows"]:,}** | **{s["episodes"]:,}** |', '',
         f'{s["mal_anime"]:,} MyAnimeList entries are referenced, with {s["covers"]:,} covers stored in this '
-        f'repository. The source is [{meta["source_repo"]}](https://huggingface.co/datasets/{meta["source_repo"]}) '
+        f'repository. The source is the dataset `{meta["source_repo"]}` '
         f'at revision `{meta["source_revision"][:8]}`, which lists {meta["source_shows"]:,} shows; this snapshot '
         f'covers {s["shows"]:,} of them ({_pct(s["shows"], meta["source_shows"])}). Generated {meta["generated_at"]}.',
         '',
