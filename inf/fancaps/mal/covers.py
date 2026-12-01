@@ -9,6 +9,7 @@ from ditk import logging
 from PIL import Image
 
 from .net import COUNTERS, RateLimiter, USER_AGENT, request
+from .safety import MAL_CDN_HOSTS, MAX_COVER_BYTES, MAX_COVER_PIXELS, host_in, read_limited
 from .tables import cover_path
 
 #: Covers come as 225x318 JPEG of about 65 KB; re-encoding at this quality brings them to about 20 KB.
@@ -47,14 +48,25 @@ class CoverStore:
                 return rel, hashlib.sha256(f.read()).hexdigest()
         if not source_url:
             return None
+        if not source_url.startswith('https://') or not host_in(source_url, MAL_CDN_HOSTS):
+            logging.warning(f'Cover of MAL {mal_id} refused, not on the MAL image host: {source_url[:80]!r}')
+            return None
         with self._lock:
             if mal_id in self._failed:
                 return None
         try:
-            r = request('GET', source_url, self._limiter, tries=4, timeout=30, headers={'User-Agent': USER_AGENT})
-            if r.status_code != 200:
-                raise RuntimeError(f'http {r.status_code}')
-            image = Image.open(io.BytesIO(r.content)).convert('RGB')
+            r = request('GET', source_url, self._limiter, tries=4, timeout=30, stream=True, allow_redirects=False,
+                        headers={'User-Agent': USER_AGENT})
+            with r:
+                if r.status_code != 200:
+                    raise RuntimeError(f'http {r.status_code}')
+                raw = read_limited(r, MAX_COVER_BYTES)
+            if raw is None:
+                raise RuntimeError(f'longer than {MAX_COVER_BYTES} bytes')
+            image = Image.open(io.BytesIO(raw))  # lazy: only the header is read here
+            if image.width * image.height > MAX_COVER_PIXELS:
+                raise RuntimeError(f'{image.width}x{image.height} pixels is too many')
+            image = image.convert('RGB')
             if image.width > _MAX_WIDTH:
                 image = image.resize((_MAX_WIDTH, round(image.height * _MAX_WIDTH / image.width)), Image.LANCZOS)
             os.makedirs(os.path.dirname(local), exist_ok=True)

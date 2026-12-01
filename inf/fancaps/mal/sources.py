@@ -7,9 +7,11 @@ import html
 import os
 import re
 from typing import Dict, List, Optional
+from urllib.parse import urljoin
 
 from .config import LlmConfig
 from .net import COUNTERS, RateLimiter, SingleFlightCache, USER_AGENT, request
+from .safety import MAX_PAGE_BYTES, host_in, is_text_response, public_host, read_limited, MAL_HOSTS
 from .text import parse_duration
 
 MAL_API = os.environ.get('MALMATCH_MAL_API', 'https://api.tenrai.org/v1').rstrip('/')
@@ -18,12 +20,18 @@ _AL_FIELDS = 'id idMal format episodes seasonYear countryOfOrigin title{romaji e
 _MAX_EPISODE_PAGES = 30
 
 
+def _mal_url(url: Optional[str], mal_id: int) -> str:
+    """The mirror's link to the entry when it really points to MyAnimeList, else the canonical one."""
+    return url if host_in(url, MAL_HOSTS) else f'https://myanimelist.net/anime/{mal_id}'
+
+
 def compact(x: dict) -> dict:
     """The part of a Jikan anime object this job uses."""
     aired = x.get('aired') or {}
     images = ((x.get('images') or {}).get('jpg')) or {}
     return dict(
-        mal_id=x['mal_id'], url=x.get('url'), title=x.get('title'), english=x.get('title_english'),
+        mal_id=x['mal_id'], url=_mal_url(x.get('url'), x['mal_id']), title=x.get('title'),
+        english=x.get('title_english'),
         japanese=x.get('title_japanese'), synonyms=(x.get('title_synonyms') or [])[:4], type=x.get('type'),
         episodes=x.get('episodes'), status=x.get('status'),
         aired_from=(aired.get('from') or '')[:10], aired_to=(aired.get('to') or '')[:10],
@@ -96,7 +104,8 @@ class Sources:
             body = r.json()
             episodes += [dict(n=e['mal_id'], title=e.get('title'), title_japanese=e.get('title_japanese'),
                               recap=bool(e.get('recap')), filler=bool(e.get('filler')),
-                              aired=(e.get('aired') or '')[:10], duration=e.get('duration'), url=e.get('url'))
+                              aired=(e.get('aired') or '')[:10], duration=e.get('duration'),
+                              url=e.get('url') if host_in(e.get('url'), MAL_HOSTS) else None)
                          for e in body.get('data') or []]
             if not (body.get('pagination') or {}).get('has_next_page'):
                 break
@@ -152,13 +161,35 @@ class Sources:
                 for x in r.json().get('results') or []]
 
     def web_fetch(self, url: str) -> Dict:
+        """Plain text of a public web page. The address comes from a model that may have been steered by a
+        poisoned page, so it must be public (checked again at every redirect), the body is capped and only
+        text types are read."""
         COUNTERS.bump('web_fetches')
+        current = url
         try:
-            r = request('GET', url, self._web_limiter, tries=2, timeout=25, headers={'User-Agent': USER_AGENT})
+            for _ in range(4):
+                if not public_host(current):
+                    return {'error': 'refused: not a public http(s) address'}
+                r = request('GET', current, self._web_limiter, tries=2, timeout=25, stream=True,
+                            allow_redirects=False, headers={'User-Agent': USER_AGENT})
+                if r.status_code in (301, 302, 303, 307, 308) and r.headers.get('Location'):
+                    current = urljoin(current, r.headers['Location'])
+                    r.close()
+                    continue
+                break
+            else:
+                return {'error': 'too many redirects'}
+            with r:
+                if r.status_code != 200:
+                    return {'error': f'http {r.status_code}'}
+                if not is_text_response(r):
+                    return {'error': 'refused: not a text page'}
+                body = read_limited(r, MAX_PAGE_BYTES)
+                if body is None:
+                    return {'error': f'refused: longer than {MAX_PAGE_BYTES} bytes'}
         except RuntimeError as err:
             return {'error': str(err)[:200]}
-        if r.status_code != 200:
-            return {'error': f'http {r.status_code}'}
-        text = re.sub(r'(?is)<(script|style|noscript)[^>]*>.*?</\1>', ' ', r.text)
+        page = body.decode(r.encoding or 'utf-8', errors='replace')
+        text = re.sub(r'(?is)<(script|style|noscript)[^>]*>.*?</\1>', ' ', page)
         text = re.sub(r'(?s)<[^>]+>', ' ', text)
         return {'url': url, 'text': re.sub(r'\s+', ' ', html.unescape(text)).strip()[:3500]}

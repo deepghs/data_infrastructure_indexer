@@ -10,6 +10,7 @@ from collections import Counter
 from typing import Dict, List, Set
 
 from .render import render_site, summarize
+from .safety import MAL_HOSTS, host_in, is_http_url
 from .snapshot import GENERATED_ROOTS, sha256_of
 from .tables import EPISODE_STATUSES, EVIDENCE, STATUS_ORDER, Tables, cover_path, show_status
 
@@ -113,6 +114,19 @@ def check_tables(tables: Tables) -> List[str]:
     stray = {k for k, _ in mal_ep_keys} - set(anime)
     if stray:
         problems.append(f'mal_episodes of entries not in mal_anime: {sorted(stray)[:10]}')
+    # every URL ends up in a published page: Fancaps ones must be http(s), MAL ones must be on MyAnimeList
+    for b in tables.bangumi:
+        if not is_http_url(b['fancaps_url']):
+            problems.append(f'show {b["fancaps_bangumi_id"]}: fancaps_url is not an http(s) URL')
+    for e in tables.episodes:
+        if not is_http_url(e['fancaps_url']):
+            problems.append(f'episode {e["fancaps_episode_id"]}: fancaps_url is not an http(s) URL')
+    for r in tables.mal_anime:
+        if not host_in(r['mal_url'], MAL_HOSTS):
+            problems.append(f'MAL {r["mal_id"]}: mal_url is not on MyAnimeList')
+    for r in tables.mal_episodes:
+        if r['url'] is not None and not host_in(r['url'], MAL_HOSTS):
+            problems.append(f'MAL {r["mal_anime_id"]} episode {r["mal_episode_id"]}: url is not on MyAnimeList')
     for r in tables.mal_anime:
         if r['cover_path'] is not None and r['cover_path'] != cover_path(r['mal_id']):
             problems.append(f'MAL {r["mal_id"]}: cover_path {r["cover_path"]} is not the canonical path')

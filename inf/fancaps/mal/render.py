@@ -4,9 +4,11 @@ Every function here is a pure function of the tables and of ``meta`` (the timest
 that a commit can be audited by rendering again from the parquet files it contains and comparing bytes.
 """
 import posixpath
+import re
 from collections import Counter
 from typing import Dict, List, Optional
 
+from .safety import safe_link_target
 from .tables import EVIDENCE, STATUS_ORDER, Tables
 
 LATEST_SHOWS = 30
@@ -53,7 +55,13 @@ def esc(text: Optional[str]) -> str:
 
 
 def link(text: str, url: Optional[str]) -> str:
-    return f'[{esc(text)}]({url})' if url else esc(text)
+    """A markdown link. An http(s) target is sanitised, a relative page path is kept, anything else (a
+    ``javascript:`` or ``data:`` address, say) is rendered as bare text."""
+    if url and not re.match(r'^[A-Za-z][A-Za-z0-9+.-]*:', url):
+        target = url
+    else:
+        target = safe_link_target(url)
+    return f'[{esc(text)}]({target})' if target else esc(text)
 
 
 def anime_title(row: dict) -> str:
@@ -70,7 +78,8 @@ def cover_img(row: Optional[dict], src: str, width: int) -> str:
     if not row or not row.get('cover_path'):
         return ''
     img = f'<img src="{rel(src, row["cover_path"])}" width="{width}" alt="cover of MAL {row["mal_id"]}">'
-    return f'<a href="{row["mal_url"]}">{img}</a>'
+    target = safe_link_target(row['mal_url'])
+    return f'<a href="{target}">{img}</a>' if target else img
 
 
 def mal_episode_url(anime: dict, episode: Optional[dict], number: int) -> str:
