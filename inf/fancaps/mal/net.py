@@ -45,7 +45,8 @@ class Counters:
 COUNTERS = Counters()
 
 
-def request(method: str, url: str, limiter: RateLimiter, tries: int = 6, timeout: float = 40.0, **kwargs):
+def request(method: str, url: str, limiter: RateLimiter, tries: int = 6, timeout: float = 40.0, session=None,
+            **kwargs):
     """One HTTP request with retries on 429 and 5xx (honouring ``Retry-After``) and on network errors.
 
     Raises ``RuntimeError`` once every attempt failed. A 4xx other than 429 is returned to the caller.
@@ -54,7 +55,7 @@ def request(method: str, url: str, limiter: RateLimiter, tries: int = 6, timeout
     for attempt in range(tries):
         limiter.wait()
         try:
-            resp = requests.request(method, url, timeout=timeout, **kwargs)
+            resp = (session or requests).request(method, url, timeout=timeout, **kwargs)
             if resp.status_code in (429, 500, 502, 503, 504):
                 last = f'http {resp.status_code}'
                 COUNTERS.bump('http_retry')

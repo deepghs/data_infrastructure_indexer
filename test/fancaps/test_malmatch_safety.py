@@ -153,3 +153,88 @@ class TestPublishedLinks:
         problems = check_tables(tables)
         assert any('mal_url is not on MyAnimeList' in p for p in problems)
         assert any('fancaps_url is not an http(s) URL' in p for p in problems)
+
+
+@pytest.mark.unittest
+class TestDnsRebinding:
+    """A name that is public when checked and internal when connected to must not be reached."""
+
+    @pytest.fixture()
+    def server(self, monkeypatch):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        for name in ('http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setattr('inf.fancaps.mal.net.time.sleep', lambda seconds: None)
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get('Host')))
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/plain')
+                self.end_headers()
+                self.wfile.write(b'internal secret')
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        yield srv.server_address[1], seen
+        srv.shutdown()
+
+    def test_the_pinned_session_never_connects_to_loopback(self, server):
+        from inf.fancaps.mal.safety import public_only_session
+        port, seen = server
+        with pytest.raises(requests.ConnectionError):
+            public_only_session().get(f'http://127.0.0.1:{port}/', timeout=5)
+        assert seen == []
+
+    def test_a_name_that_changes_its_answer_is_not_followed(self, server, monkeypatch):
+        import socket
+        port, seen = server
+        answers = []
+        real = socket.getaddrinfo
+
+        def rebinding(host, *args, **kwargs):
+            if host != 'rebind.test':
+                return real(host, *args, **kwargs)
+            answers.append(1)
+            ip = '93.184.216.34' if len(answers) == 1 else '127.0.0.1'  # public for the check, loopback after
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', (ip, port))]
+
+        monkeypatch.setattr(socket, 'getaddrinfo', rebinding)
+        result = Sources().web_fetch(f'http://rebind.test:{port}/')
+        assert 'error' in result and 'internal secret' not in str(result)
+        assert len(answers) >= 2, 'the name was resolved for the check and again when connecting'
+        assert seen == []
+
+    def test_a_vetted_address_is_what_the_connection_uses_and_the_host_name_is_kept(self, server, monkeypatch):
+        port, seen = server
+        monkeypatch.setattr('inf.fancaps.mal.safety.pin_public_address', lambda host, p: '127.0.0.1')
+        monkeypatch.setattr('inf.fancaps.mal.sources.public_host', lambda url: True)
+        result = Sources().web_fetch(f'http://allowed.test:{port}/x')
+        assert result['text'] == 'internal secret'  # reachable only because the (patched) vetting allowed it
+        assert seen == [('/x', f'allowed.test:{port}')]
+
+    def test_a_configured_proxy_falls_back_to_the_checked_lookup(self, monkeypatch):
+        from inf.fancaps.mal.safety import public_only_session, session_for
+        pinned = public_only_session()
+        monkeypatch.setenv('https_proxy', 'http://proxy.example:3128')
+        monkeypatch.delenv('no_proxy', raising=False)
+        monkeypatch.delenv('NO_PROXY', raising=False)
+        assert session_for('https://example.org/', pinned) is None
+        for name in ('https_proxy', 'HTTPS_PROXY', 'http_proxy', 'HTTP_PROXY', 'all_proxy', 'ALL_PROXY'):
+            monkeypatch.delenv(name, raising=False)
+        assert session_for('https://example.org/', pinned) is pinned
+
+    def test_a_bare_no_proxy_setting_does_not_switch_pinning_off(self, monkeypatch):
+        """Regression: NO_PROXY alone makes the proxy table non-empty although no proxy applies."""
+        from inf.fancaps.mal.safety import public_only_session, session_for
+        pinned = public_only_session()
+        for name in ('https_proxy', 'HTTPS_PROXY', 'http_proxy', 'HTTP_PROXY', 'all_proxy', 'ALL_PROXY'):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv('NO_PROXY', 'localhost,127.0.0.1,intranet.example')
+        assert session_for('http://rebind.test:8000/', pinned) is pinned

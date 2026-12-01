@@ -12,6 +12,10 @@ from typing import Iterable, Optional
 from urllib.parse import quote, urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
+from requests.utils import get_environ_proxies, select_proxy
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 
 MAL_HOSTS = ('myanimelist.net', 'www.myanimelist.net')
 MAL_CDN_HOSTS = ('cdn.myanimelist.net',)
@@ -77,3 +81,66 @@ def read_limited(response: requests.Response, limit: int) -> Optional[bytes]:
 
 def is_text_response(response: requests.Response) -> bool:
     return (response.headers.get('Content-Type') or '').lower().startswith(_TEXT_TYPES)
+
+
+def pin_public_address(host: str, port: int) -> str:
+    """Resolve ``host`` once and return a public address to connect to; ``OSError`` when it has none.
+
+    Checking a name and connecting to it are two lookups, and a hostile DNS server can answer differently the
+    second time (DNS rebinding). Connecting to the address returned here removes the second lookup.
+    """
+    infos = socket.getaddrinfo(host.strip('[]'), port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split('%')[0])
+        if (getattr(ip, 'ipv4_mapped', None) or ip).is_global:
+            return info[4][0]
+    raise OSError(f'refused: {host} resolves only to non-public addresses')
+
+
+class _PinnedConnection:
+    """Mixin for urllib3 connections: connect to the vetted address, keep the host name for TLS."""
+
+    def _new_conn(self):
+        host = getattr(self, '_dns_host', None) or self.host
+        self._dns_host = pin_public_address(host, self.port)
+        return super()._new_conn()
+
+
+class _PinnedHTTP(_PinnedConnection, HTTPConnection):
+    pass
+
+
+class _PinnedHTTPS(_PinnedConnection, HTTPSConnection):
+    pass
+
+
+class _PinnedHTTPPool(HTTPConnectionPool):
+    ConnectionCls = _PinnedHTTP
+
+
+class _PinnedHTTPSPool(HTTPSConnectionPool):
+    ConnectionCls = _PinnedHTTPS
+
+
+class _PublicOnlyAdapter(HTTPAdapter):
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = {'http': _PinnedHTTPPool, 'https': _PinnedHTTPSPool}
+
+
+def public_only_session() -> requests.Session:
+    """A session that can only connect to public addresses, whatever DNS answers when it connects."""
+    session = requests.Session()
+    session.trust_env = False
+    adapter = _PublicOnlyAdapter()
+    session.mount('http://', adapter)
+    session.mount('https://', adapter)
+    return session
+
+
+def session_for(url: str, pinned: requests.Session) -> Optional[requests.Session]:
+    """The pinned session, or None (the default one) when a proxy is configured for ``url``: the connection then
+    goes to the proxy, which resolves the name itself, so the address cannot be pinned and only the lookup done
+    by :func:`public_host` before the request protects."""
+    # not "is the proxy table empty": a bare NO_PROXY makes it non-empty while no proxy applies to the url
+    return None if select_proxy(url, get_environ_proxies(url)) else pinned

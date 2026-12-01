@@ -11,7 +11,8 @@ from urllib.parse import urljoin
 
 from .config import LlmConfig
 from .net import COUNTERS, RateLimiter, SingleFlightCache, USER_AGENT, request
-from .safety import MAX_PAGE_BYTES, host_in, is_text_response, public_host, read_limited, MAL_HOSTS
+from .safety import (MAL_HOSTS, MAX_PAGE_BYTES, host_in, is_text_response, public_host, public_only_session,
+                     read_limited, session_for)
 from .text import parse_duration
 
 MAL_API = os.environ.get('MALMATCH_MAL_API', 'https://api.tenrai.org/v1').rstrip('/')
@@ -53,6 +54,7 @@ class Sources:
         self._search_limiter = RateLimiter(3.0)
         self._web_limiter = RateLimiter(4.0)
         self._cache = SingleFlightCache()
+        self._fetch_session = public_only_session()
 
     # --- MAL ---------------------------------------------------------------------------------------
     def mal_search(self, q: str, limit: int = 8) -> List[dict]:
@@ -171,7 +173,8 @@ class Sources:
                 if not public_host(current):
                     return {'error': 'refused: not a public http(s) address'}
                 r = request('GET', current, self._web_limiter, tries=2, timeout=25, stream=True,
-                            allow_redirects=False, headers={'User-Agent': USER_AGENT})
+                            allow_redirects=False, headers={'User-Agent': USER_AGENT},
+                            session=session_for(current, self._fetch_session))
                 if r.status_code in (301, 302, 303, 307, 308) and r.headers.get('Location'):
                     current = urljoin(current, r.headers['Location'])
                     r.close()
