@@ -1,0 +1,152 @@
+#file: noinspection YAMLSchemaValidation
+name: Fancaps MAL Match
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: 'Dataset repository to publish to (empty means the default, deepghs/fancaps_index_malmatch)'
+        required: false
+        default: ''
+      max_time_limit:
+        description: 'Stop scheduling shows after this duration (e.g. 5h, 20m)'
+        required: false
+        default: '5h'
+      deploy_span:
+        description: 'Minimum interval between two commits while results keep arriving'
+        required: false
+        default: '5m'
+      workers:
+        description: 'Shows matched at the same time'
+        required: false
+        default: '12'
+      recheck_days:
+        description: 'Match a show again when its last verdict was not exact (or its entry is airing) and is older'
+        required: false
+        default: '6.5'
+      full_recheck_days:
+        description: 'Match even an exact show again when its verdict is older than this'
+        required: false
+        default: '90'
+      max_shows:
+        description: 'Stop after this many shows (empty means unlimited; use a small number for a smoke run)'
+        required: false
+        default: ''
+      show_ids:
+        description: 'Only these Fancaps show ids, separated by spaces (empty means every show that needs work)'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Build and audit everything, upload nothing'
+        required: false
+        default: 'false'
+  # Once a week, kept off until the first supervised runs are verified. A run only touches shows that are new,
+  # changed on Fancaps, still unresolved, airing, or whose exact verdict is older than full_recheck_days, so a
+  # quiet week costs little. Runs never overlap: the concurrency group queues a second one behind the first.
+  # schedule:
+  #   - cron: '23 3 * * 1'
+
+concurrency:
+  group: fc-malmatch
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  malmatch:
+    name: Fancaps MAL Match
+    runs-on: ${{ matrix.os }}
+    # GitHub hard-kills a job at 360 minutes; leave room for the final commit.
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - 'ubuntu-latest'
+        python-version:
+          - '3.11'
+
+    steps:
+      - name: Get system version for Linux
+        if: ${{ contains(matrix.os, 'ubuntu') }}
+        shell: bash
+        run: |
+          echo "OS_NAME=Linux" >> $GITHUB_ENV
+          echo "IS_WIN=" >> $GITHUB_ENV
+          echo "IS_MAC=" >> $GITHUB_ENV
+      - name: Set environment for Cpython
+        if: ${{ !contains(matrix.python-version, 'pypy') }}
+        shell: bash
+        run: |
+          echo "IS_PYPY=" >> $GITHUB_ENV
+      - name: Checkout code
+        uses: actions/checkout@v2
+        with:
+          fetch-depth: 20
+          submodules: 'recursive'
+      - name: Set up system dependencies on Linux
+        if: ${{ env.OS_NAME == 'Linux' }}
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tree wget curl make zip
+          sudo apt-get install -y git-lfs
+      - name: Set up python ${{ matrix.python-version }}
+        uses: actions/setup-python@v2
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Test the basic environment
+        shell: bash
+        run: |
+          python -V
+          pip --version
+          df -h /
+          free -h
+      - name: Run malmatch
+        env:
+          CI: 'true'
+          HF_ENDPOINT: ${{ secrets.HF_ENDPOINT }}
+          HF_HUB_ENABLE_HF_TRANSFER: '1'
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MALMATCH_LLM_BASE_URL: ${{ secrets.MALMATCH_LLM_BASE_URL }}
+          MALMATCH_LLM_API_KEY: ${{ secrets.MALMATCH_LLM_API_KEY }}
+          MALMATCH_LLM_MODELS: ${{ secrets.MALMATCH_LLM_MODELS }}
+          MALMATCH_SEARCH_URL: ${{ secrets.MALMATCH_SEARCH_URL }}
+          MALMATCH_SEARCH_API_KEY: ${{ secrets.MALMATCH_SEARCH_API_KEY }}
+          REPOSITORY: ${{ github.event.inputs.repository || '' }}
+          MAX_TIME_LIMIT: ${{ github.event.inputs.max_time_limit || '5h' }}
+          DEPLOY_SPAN: ${{ github.event.inputs.deploy_span || '5m' }}
+          WORKERS: ${{ github.event.inputs.workers || '12' }}
+          RECHECK_DAYS: ${{ github.event.inputs.recheck_days || '6.5' }}
+          FULL_RECHECK_DAYS: ${{ github.event.inputs.full_recheck_days || '90' }}
+          MAX_SHOWS: ${{ github.event.inputs.max_shows || '' }}
+          SHOW_IDS: ${{ github.event.inputs.show_ids || '' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        shell: bash
+        run: |
+          EXTRA=()
+          if [ -n "$REPOSITORY" ]; then
+            EXTRA+=(--repository "$REPOSITORY")
+          fi
+          if [ -n "$MAX_SHOWS" ]; then
+            EXTRA+=(--max-shows "$MAX_SHOWS")
+          fi
+          for ID in $SHOW_IDS; do
+            EXTRA+=(--show-id "$ID")
+          done
+          if [ "$DRY_RUN" = "true" ]; then
+            EXTRA+=(--dry-run)
+          fi
+          python -m inf.fancaps.malmatch \
+            --max-time-limit "$MAX_TIME_LIMIT" \
+            --deploy-span "$DEPLOY_SPAN" \
+            --workers "$WORKERS" \
+            --recheck-days "$RECHECK_DAYS" \
+            --full-recheck-days "$FULL_RECHECK_DAYS" \
+            "${EXTRA[@]}"
