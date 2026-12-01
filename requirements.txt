@@ -54,3 +54,6 @@ cloudscraper
 
 # Distribution plots on the fancaps dataset card.
 matplotlib
+
+# MAL cover images of the malmatch job are re-encoded before they are committed.
+Pillow

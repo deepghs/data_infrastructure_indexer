@@ -1,0 +1,352 @@
+"""Human-readable pages: the dataset card, a paged list of every show, an attention list, one page per show.
+
+Every function here is a pure function of the tables and of ``meta`` (the timestamp and source revision), so
+that a commit can be audited by rendering again from the parquet files it contains and comparing bytes.
+"""
+import posixpath
+from collections import Counter
+from typing import Dict, List, Optional
+
+from .tables import EVIDENCE, STATUS_ORDER, Tables
+
+LATEST_SHOWS = 30
+SHOWS_PER_PAGE = 100
+ATTENTION_MAX = 500
+_COVER_WIDTH = 56
+_DETAIL_COVER_WIDTH = 96
+
+STATUS_LABEL = {
+    'exact': '✅ exact',
+    'partial': '🟡 partial',
+    'unresolved': '❓ unresolved',
+    'not_on_mal': '🚫 not on MAL',
+}
+STATUS_MEANING = {
+    'exact': 'every episode is mapped and was confirmed by the checks and two independent judges',
+    'partial': 'some episodes are exact, the rest could not be proven yet',
+    'unresolved': 'nothing could be proven yet; the candidate entries are listed as hints',
+    'not_on_mal': 'both judges found no MyAnimeList entry (usually MAL is just late, the show is checked again)',
+}
+
+
+# --- paths and small helpers -------------------------------------------------------------------------
+def show_path(bangumi_id: int) -> str:
+    return f'shows/{bangumi_id // 1000:03d}/{bangumi_id}.md'
+
+
+def page_path(number: int) -> str:
+    return f'shows/pages/{number:04d}.md'
+
+
+def rel(src: str, dst: str) -> str:
+    """Relative link from the file ``src`` to ``dst`` (both repository paths)."""
+    return posixpath.relpath(dst, posixpath.dirname(src) or '.')
+
+
+def esc(text: Optional[str]) -> str:
+    """Text safe inside a markdown table cell."""
+    if text is None:
+        return ''
+    out = str(text).replace('\\', '\\\\').replace('|', '\\|').replace('\n', ' ').replace('\r', ' ')
+    out = out.replace('<', '&lt;').replace('>', '&gt;').replace('[', '\\[').replace(']', '\\]')
+    return out.strip()
+
+
+def link(text: str, url: Optional[str]) -> str:
+    return f'[{esc(text)}]({url})' if url else esc(text)
+
+
+def anime_title(row: dict) -> str:
+    return row.get('title_english') or row.get('title') or f'MAL {row["mal_id"]}'
+
+
+def anime_facts(row: dict) -> str:
+    bits = [row.get('type'), str(row['year']) if row.get('year') else (row.get('aired_from') or '')[:4] or None,
+            f'{row["episodes"]} eps' if row.get('episodes') else None]
+    return ' · '.join(b for b in bits if b)
+
+
+def cover_img(row: Optional[dict], src: str, width: int) -> str:
+    if not row or not row.get('cover_path'):
+        return ''
+    img = f'<img src="{rel(src, row["cover_path"])}" width="{width}" alt="cover of MAL {row["mal_id"]}">'
+    return f'<a href="{row["mal_url"]}">{img}</a>'
+
+
+def mal_episode_url(anime: dict, episode: Optional[dict], number: int) -> str:
+    if episode and episode.get('url'):
+        return episode['url']
+    return f'{anime["mal_url"]}/episode/{number}'
+
+
+class Index:
+    """Lookups over the tables, built once per render."""
+
+    def __init__(self, tables: Tables):
+        self.anime = {r['mal_id']: r for r in tables.mal_anime}
+        self.mal_ep = {(r['mal_anime_id'], r['mal_episode_id']): r for r in tables.mal_episodes}
+        self.episodes: Dict[int, List[dict]] = {}
+        for row in tables.episodes:
+            self.episodes.setdefault(row['fancaps_bangumi_id'], []).append(row)
+        for rows in self.episodes.values():
+            rows.sort(key=lambda r: r['position'])
+
+
+# --- one row per show --------------------------------------------------------------------------------
+def _mal_cell(b: dict, index: Index, limit: int = 3) -> str:
+    ids = b['mal_ids']
+    prefix = ''
+    if not ids:
+        ids, prefix = b['candidate_mal_ids'], '<i>candidates</i><br>'
+    if not ids:
+        return '—'
+    lines = []
+    for mal_id in ids[:limit]:
+        row = index.anime[mal_id]
+        lines.append(f'{link(anime_title(row), row["mal_url"])} <sub>{esc(anime_facts(row))}</sub>')
+    if len(ids) > limit:
+        lines.append(f'<i>+{len(ids) - limit} more</i>')
+    return prefix + '<br>'.join(lines)
+
+
+def _show_cover(b: dict, index: Index, src: str, width: int = _COVER_WIDTH) -> str:
+    for mal_id in b['mal_ids'] or b['candidate_mal_ids']:
+        html = cover_img(index.anime[mal_id], src, width)
+        if html:
+            return html
+    return ''
+
+
+def _episodes_cell(b: dict, index: Index) -> str:
+    known = [index.anime[i].get('episodes') for i in b['mal_ids']]
+    mal = sum(k for k in known if k) if known and all(known) else None
+    return f'{b["fancaps_episode_count"]} / {mal if mal is not None else "?"}'
+
+
+def show_row(b: dict, index: Index, src: str) -> str:
+    cells = [
+        _show_cover(b, index, src),
+        f'{link(b["fancaps_title"], b["fancaps_url"])}<br><sub>Fancaps {b["fancaps_bangumi_id"]}</sub>',
+        _mal_cell(b, index),
+        _episodes_cell(b, index),
+        STATUS_LABEL[b['status']],
+        link('details', rel(src, show_path(b['fancaps_bangumi_id']))),
+    ]
+    return '| ' + ' | '.join(cells) + ' |'
+
+
+SHOW_TABLE_HEAD = ['| | Fancaps | MyAnimeList | Episodes (Fancaps / MAL) | Status | |', '|:--:|:--|:--|:--:|:--|:--|']
+
+
+# --- counts ------------------------------------------------------------------------------------------
+def summarize(tables: Tables) -> dict:
+    shows = Counter(b['status'] for b in tables.bangumi)
+    episodes = Counter(e['status'] for e in tables.episodes)
+    evidence = Counter(e['evidence'] for e in tables.episodes if e['status'] == 'exact')
+    return dict(
+        shows=len(tables.bangumi), episodes=len(tables.episodes), shows_by_status=dict(shows),
+        episodes_by_status=dict(episodes), evidence=dict(evidence), mal_anime=len(tables.mal_anime),
+        mal_episodes=len(tables.mal_episodes), covers=sum(1 for r in tables.mal_anime if r['cover_path']),
+        images=sum(b['fancaps_image_count'] for b in tables.bangumi))
+
+
+def _size_tag(n: int) -> str:
+    for limit, tag in ((1000, 'n<1K'), (10000, '1K<n<10K'), (100000, '10K<n<100K'), (1000000, '100K<n<1M')):
+        if n < limit:
+            return tag
+    return 'n>1M'
+
+
+def _pct(part: int, whole: int) -> str:
+    return f'{100 * part / whole:.1f}%' if whole else '–'
+
+
+# --- pages -------------------------------------------------------------------------------------------
+def render_root(tables: Tables, index: Index, meta: dict) -> str:
+    s = summarize(tables)
+    src = 'README.md'
+    lines = [
+        '---', 'license: other', 'language:', '- en', '- ja', 'tags:', '- anime', '- myanimelist', '- fancaps',
+        '- entity-matching', 'size_categories:', f'- {_size_tag(s["episodes"])}', 'source_datasets:',
+        f'- {meta["source_repo"]}', '---', '',
+        '# Fancaps ⇄ MyAnimeList id mapping', '',
+        'Every anime show and episode of [Fancaps](https://fancaps.net/) matched, exactly, to its '
+        '[MyAnimeList](https://myanimelist.net/) entry and episode. Fancaps knows shows by its own ids and '
+        'episodes by their position in a show; MyAnimeList splits seasons, split cours, OVAs and specials into '
+        'separate entries that number their own episodes. The tables here say which is which, and nothing in '
+        'them is a guess: what could not be proven stays marked as such and is looked at again every week.', '',
+        '## At a glance', '',
+        '| | shows | episodes |', '|:--|--:|--:|',
+    ]
+    for status in STATUS_ORDER:
+        n_show = s['shows_by_status'].get(status, 0)
+        n_ep = s['episodes_by_status'].get(status, 0) if status != 'partial' else None
+        lines.append(f'| {STATUS_LABEL[status]} | {n_show:,} ({_pct(n_show, s["shows"])}) | '
+                     + (f'{n_ep:,} ({_pct(n_ep, s["episodes"])})' if n_ep is not None else '') + ' |')
+    lines += [
+        f'| **total** | **{s["shows"]:,}** | **{s["episodes"]:,}** |', '',
+        f'{s["mal_anime"]:,} MyAnimeList entries are referenced, with {s["covers"]:,} covers stored in this '
+        f'repository. The source is [{meta["source_repo"]}](https://huggingface.co/datasets/{meta["source_repo"]}) '
+        f'at revision `{meta["source_revision"][:8]}`, which lists {meta["source_shows"]:,} shows; this snapshot '
+        f'covers {s["shows"]:,} of them ({_pct(s["shows"], meta["source_shows"])}). Generated {meta["generated_at"]}.',
+        '',
+        '## Latest shows', '',
+        f'The {min(LATEST_SHOWS, s["shows"])} newest shows by Fancaps id. Every show, with every episode, is '
+        f'under [all shows](shows/README.md); the ones still waiting for a proof are under '
+        f'[needs attention](attention/README.md).', '',
+    ] + SHOW_TABLE_HEAD
+    for b in tables.bangumi[:LATEST_SHOWS]:
+        lines.append(show_row(b, index, src))
+    lines += ['', '## Browse', '',
+              '- [All shows](shows/README.md), newest first, a hundred to a page',
+              '- [Needs attention](attention/README.md): partial, unresolved and not-on-MAL shows', '',
+              '## Tables', '',
+              '| file | one row per | key columns |', '|:--|:--|:--|',
+              '| `bangumi.parquet` | Fancaps show | `fancaps_bangumi_id`, `status`, `mal_ids`, `candidate_mal_ids` |',
+              '| `episodes.parquet` | Fancaps episode | `fancaps_episode_id`, `status`, `mal_pairs` '
+              '(list of `(anime_id, episode_id)`), `evidence` |',
+              '| `mal_anime.parquet` | referenced MAL entry | `mal_id`, `title`, `type`, `cover_path` |',
+              '| `mal_episodes.parquet` | episode of those entries | `mal_anime_id`, `mal_episode_id`, `title` |', '',
+              'A show maps to `mal_ids`, usually one entry and several where MyAnimeList splits a franchise, none '
+              'where MyAnimeList has no entry. An episode maps to `mal_pairs`: one `(anime_id, episode_id)` '
+              'normally, two for an upload that holds two episodes, `(anime_id, null)` when the show is on '
+              'MyAnimeList but that episode is not, and an empty list when the episode is `unresolved` or '
+              '`not_on_mal`. `episode_id` is the episode number inside its MyAnimeList entry.', '',
+              '```python', 'import pandas as pd', 'from huggingface_hub import hf_hub_download', '',
+              f'path = hf_hub_download("{meta["repository"]}", "episodes.parquet", repo_type="dataset")',
+              'episodes = pd.read_parquet(path)',
+              'exact = episodes[episodes["status"] == "exact"]', '```', '',
+              '## Statuses', '', '| status | meaning |', '|:--|:--|']
+    for status in STATUS_ORDER:
+        lines.append(f'| {STATUS_LABEL[status]} | {STATUS_MEANING[status]} |')
+    lines += ['',
+              '`not_on_mal`, `unresolved` and `(anime_id, null)` are observations at the time of the check, not '
+              'facts: a new show often is not on MyAnimeList yet, and an airing show gets its episode list '
+              'week by week. They carry `checked_at` and are rechecked by every run.', '',
+              '## How an answer becomes exact', '',
+              '1. A deterministic rule decides the easy majority of shows: one MyAnimeList entry carries the title '
+              'almost verbatim and its year and episode count fit.',
+              '2. For the rest, two independently prompted language models search and answer. They never see each '
+              'other\'s answer, and each only gets the code\'s findings about its own answer to correct it once.',
+              '3. Every episode mapping is checked by code: ids must come from what the judges were shown, '
+              'episode numbers must exist, titled episodes must match the MyAnimeList title, specials must sit '
+              'where their air date allows, and the screenshot count (Fancaps takes a frame about every two '
+              'seconds, so the count is the length of the episode) must fit the MyAnimeList length.',
+              '4. An episode is `exact` only where both judges agree and the checks pass.', '',
+              '`evidence` says what backs an exact episode beyond that agreement:', '',
+              '| evidence | exact episodes | meaning |', '|:--|--:|:--|']
+    meaning = {'title': 'the episode name matches the MyAnimeList title',
+               'label': 'the Fancaps label number is the MyAnimeList episode number',
+               'duration': 'the screenshot count matches the MyAnimeList length',
+               'consensus': 'two judges agree and the checks pass, nothing objective beyond that'}
+    for name in EVIDENCE:
+        lines.append(f'| `{name}` | {s["evidence"].get(name, 0):,} | {meaning[name]} |')
+    return '\n'.join(lines) + '\n'
+
+
+def render_show(b: dict, index: Index) -> str:
+    src = show_path(b['fancaps_bangumi_id'])
+    lines = [f'# {esc(b["fancaps_title"])}', '',
+             f'[⬅ all shows]({rel(src, "shows/README.md")}) · [dataset card]({rel(src, "README.md")}) · '
+             f'[Fancaps]({b["fancaps_url"]})', '',
+             f'**{STATUS_LABEL[b["status"]]}** · {b["fancaps_episode_count"]} episodes on Fancaps '
+             f'({b["fancaps_image_count"]:,} screenshots) · {b["exact_episodes"]} exact, '
+             f'{b["unresolved_episodes"]} unresolved, {b["not_on_mal_episodes"]} not on MAL · '
+             f'checked {b["checked_at"]} · method `{b["method"]}`']
+    if b.get('note'):
+        lines += ['', f'> {esc(b["note"])}']
+    lines += ['', '## MyAnimeList entries', '']
+    entries = [(i, 'matched') for i in b['mal_ids']] + [(i, 'candidate') for i in b['candidate_mal_ids']]
+    if entries:
+        lines += ['| | entry | facts | aired | MAL status | role |', '|:--:|:--|:--|:--|:--|:--|']
+        for mal_id, role in entries:
+            row = index.anime[mal_id]
+            aired = ' → '.join(x for x in (row.get('aired_from'), row.get('aired_to')) if x)
+            lines.append(f'| {cover_img(row, src, _DETAIL_COVER_WIDTH)} | '
+                         f'{link(anime_title(row), row["mal_url"])}<br><sub>MAL {mal_id}</sub> | '
+                         f'{esc(anime_facts(row))} | {esc(aired)} | {esc(row.get("status"))} | {role} |')
+    else:
+        lines.append('MyAnimeList has no entry for this show (yet).')
+    lines += ['', '## Episodes', '',
+              '| # | Fancaps episode | 📷 | MAL entry | MAL episode | status | evidence / note |',
+              '|--:|:--|--:|:--|:--|:--|:--|']
+    for e in index.episodes.get(b['fancaps_bangumi_id'], []):
+        anime_cells, episode_cells = [], []
+        for pair in e['mal_pairs']:
+            row = index.anime[pair['anime_id']]
+            anime_cells.append(f'{link(anime_title(row), row["mal_url"])} <sub>{pair["anime_id"]}</sub>')
+            k = pair['episode_id']
+            if k is None:
+                episode_cells.append('<i>no MAL episode</i>')
+            else:
+                detail = index.mal_ep.get((pair['anime_id'], k))
+                name = f'#{k} {detail["title"]}' if detail and detail.get('title') else f'#{k}'
+                episode_cells.append(link(name, mal_episode_url(row, detail, k)))
+        tail = e['evidence'] if e['status'] == 'exact' else e.get('note')
+        lines.append(f'| {e["position"]} | {link(e["fancaps_title"], e["fancaps_url"])} | '
+                     f'{e["image_count"] if e["image_count"] is not None else ""} | '
+                     f'{"<br>".join(anime_cells) or "—"} | {"<br>".join(episode_cells) or "—"} | '
+                     f'{STATUS_LABEL[e["status"]]} | {esc(tail)} |')
+    return '\n'.join(lines) + '\n'
+
+
+def render_pages(tables: Tables, index: Index) -> Dict[str, str]:
+    """``shows/README.md`` and the numbered pages under ``shows/pages``."""
+    shows = tables.bangumi
+    pages = [shows[i:i + SHOWS_PER_PAGE] for i in range(0, len(shows), SHOWS_PER_PAGE)]
+    files = {}
+    root = 'shows/README.md'
+    counts = Counter(b['status'] for b in shows)
+    lines = ['# All shows', '',
+             f'[⬅ dataset card]({rel(root, "README.md")}) · [needs attention]({rel(root, "attention/README.md")})', '',
+             f'{len(shows):,} shows, newest first, {SHOWS_PER_PAGE} to a page. '
+             + ', '.join(f'{STATUS_LABEL[s]} {counts.get(s, 0):,}' for s in STATUS_ORDER) + '.', '',
+             '| page | Fancaps ids | shows |', '|--:|:--|--:|']
+    for number, page in enumerate(pages, 1):
+        lines.append(f'| {link(str(number), rel(root, page_path(number)))} | '
+                     f'{page[0]["fancaps_bangumi_id"]} down to {page[-1]["fancaps_bangumi_id"]} | {len(page)} |')
+    files[root] = '\n'.join(lines) + '\n'
+    for number, page in enumerate(pages, 1):
+        src = page_path(number)
+        nav = [f'[⬅ all shows]({rel(src, root)})']
+        if number > 1:
+            nav.append(f'[‹ page {number - 1}]({rel(src, page_path(number - 1))})')
+        if number < len(pages):
+            nav.append(f'[page {number + 1} ›]({rel(src, page_path(number + 1))})')
+        body = [f'# Shows, page {number} of {len(pages)}', '', ' · '.join(nav), ''] + SHOW_TABLE_HEAD
+        body += [show_row(b, index, src) for b in page]
+        files[src] = '\n'.join(body) + '\n'
+    return files
+
+
+def render_attention(tables: Tables, index: Index) -> str:
+    src = 'attention/README.md'
+    todo = [b for b in tables.bangumi if b['status'] != 'exact']
+    lines = ['# Needs attention', '',
+             f'[⬅ dataset card]({rel(src, "README.md")}) · [all shows]({rel(src, "shows/README.md")})', '',
+             f'{len(todo):,} shows are not fully exact. They are checked again on every run; MyAnimeList may simply '
+             f'not have caught up. Newest first'
+             + (f', the newest {ATTENTION_MAX} of them' if len(todo) > ATTENTION_MAX else '') + '.', '']
+    if not todo:
+        return '\n'.join(lines + ['Nothing is waiting.']) + '\n'
+    lines += ['| | Fancaps | MyAnimeList | exact / total | Status | why | |', '|:--:|:--|:--|:--:|:--|:--|:--|']
+    for b in todo[:ATTENTION_MAX]:
+        reasons = Counter(e['note'] for e in index.episodes.get(b['fancaps_bangumi_id'], [])
+                          if e['status'] == 'unresolved' and e.get('note'))
+        why = b.get('note') or (reasons.most_common(1)[0][0] if reasons else '')
+        lines.append('| ' + ' | '.join([
+            _show_cover(b, index, src),
+            f'{link(b["fancaps_title"], b["fancaps_url"])}<br><sub>Fancaps {b["fancaps_bangumi_id"]}</sub>',
+            _mal_cell(b, index), f'{b["exact_episodes"]} / {b["fancaps_episode_count"]}', STATUS_LABEL[b['status']],
+            esc(why)[:160], link('details', rel(src, show_path(b['fancaps_bangumi_id'])))]) + ' |')
+    return '\n'.join(lines) + '\n'
+
+
+def render_site(tables: Tables, meta: dict) -> Dict[str, str]:
+    """Every markdown page of the repository, as ``{path: text}``."""
+    index = Index(tables)
+    files = {'README.md': render_root(tables, index, meta), 'attention/README.md': render_attention(tables, index)}
+    files.update(render_pages(tables, index))
+    for b in tables.bangumi:
+        files[show_path(b['fancaps_bangumi_id'])] = render_show(b, index)
+    return files
