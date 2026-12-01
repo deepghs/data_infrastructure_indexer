@@ -15,10 +15,13 @@ from hfutils.operate import get_hf_client
 from huggingface_hub import CommitOperationAdd, CommitOperationDelete
 from huggingface_hub.utils import EntryNotFoundError, RepositoryNotFoundError
 
-from inf.utils.safe import _is_retryable_upload_error, safe_hf_hub_download
+from inf.utils.safe import _get_error_status_code, safe_hf_hub_download
 
 #: Files the hub itself keeps in every dataset repository.
 _HUB_OWNED = {'.gitattributes'}
+#: Client errors that no retry fixes. Everything else (a gateway timeout, a rate limit, a head that moved
+#: under us, a dropped connection) is retried after looking at what the repository holds now.
+_FATAL_STATUS = {400, 401, 403, 404, 413, 422}
 STATE_FILES = ('bangumi.parquet', 'episodes.parquet', 'mal_anime.parquet', 'mal_episodes.parquet', 'meta.json')
 
 
@@ -95,35 +98,55 @@ class RemoteRepo:
                 changed.append(path)
         final = set(files) | keep | _HUB_OWNED
         deleted = sorted(p for p in self.files if p not in final)
-        return dict(changed=sorted(changed), deleted=deleted, hashes=hashes)
+        return dict(changed=sorted(changed), deleted=deleted, hashes=hashes, keep=sorted(keep))
 
-    def commit(self, files: Dict[str, str], plan: dict, message: str, attempts: int = 4) -> Optional[str]:
-        """Commit a plan. Returns the new commit id, or None when there was nothing to do (or a dry run)."""
+    def commit(self, files: Dict[str, str], plan: dict, message: str, attempts: int = 5) -> Optional[str]:
+        """Commit a plan. Returns the commit id, or None when there was nothing to do (or a dry run).
+
+        A request that fails may still have been carried out: a slow commit makes the gateway answer 504 while
+        the hub goes on to finish it, and sending it again with the old parent then gets a 412. So after every
+        failure the repository is read again and the plan recomputed; when nothing is left to do the commit
+        had landed, otherwise the rest is sent on top of the head as it is now.
+        """
         if not plan['changed'] and not plan['deleted']:
             return None
         if self.dry_run:
             logging.info(f'Dry run, would commit {len(plan["changed"])} changed and {len(plan["deleted"])} '
                          f'deleted files: {message}')
             return None
-        operations: List = [CommitOperationAdd(path_in_repo=p, path_or_fileobj=files[p]) for p in plan['changed']]
-        operations += [CommitOperationDelete(path_in_repo=p) for p in plan['deleted']]
         for attempt in range(1, attempts + 1):
+            operations: List = [CommitOperationAdd(path_in_repo=p, path_or_fileobj=files[p])
+                                for p in plan['changed']]
+            operations += [CommitOperationDelete(path_in_repo=p) for p in plan['deleted']]
             try:
                 info = self.client.create_commit(
                     repo_id=self.repo_id, repo_type='dataset', operations=operations, commit_message=message,
                     parent_commit=self.head)
-                break
             except Exception as err:
-                if attempt >= attempts or not _is_retryable_upload_error(err):
+                status = _get_error_status_code(err)
+                if attempt >= attempts or status in _FATAL_STATUS:
                     raise
-                logging.warning(f'Commit failed ({attempt}/{attempts}): {err!r}; retry in {10 * attempt}s')
-                time.sleep(10 * attempt)
-        for p in plan['deleted']:
-            self.files.pop(p, None)
-        for p in plan['changed']:
-            self.files[p] = dict(plan['hashes'][p])
-        self.head = info.oid
-        return info.oid
+                wait = 30 * attempt
+                logging.warning(f'Commit failed ({attempt}/{attempts}): {err!r}; looking at the repository in '
+                                f'{wait}s before trying again')
+                time.sleep(wait)
+                try:
+                    self.refresh()
+                except Exception as refresh_err:  # the hub is struggling; the next attempt will tell
+                    logging.warning(f'Could not read the repository: {refresh_err!r}')
+                    continue
+                plan = self.plan(files, plan['keep'])
+                if not plan['changed'] and not plan['deleted']:
+                    logging.info('The failed commit had landed on the hub after all.')
+                    return self.head
+                continue
+            for p in plan['deleted']:
+                self.files.pop(p, None)
+            for p in plan['changed']:
+                self.files[p] = dict(plan['hashes'][p])
+            self.head = info.oid
+            return info.oid
+        raise AssertionError('unreachable')
 
     def verify(self, files: Dict[str, str], keep: Iterable[str]) -> List[str]:
         """Differences between the repository as the hub reports it now and the state that was committed."""

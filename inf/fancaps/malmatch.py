@@ -67,6 +67,10 @@ class AuditFailed(RuntimeError):
     """A staged commit is not consistent with itself; it was not sent."""
 
 
+class CommitFailed(RuntimeError):
+    """The hub did not take a commit. Nothing is lost: the results stay in memory for the next attempt."""
+
+
 def _now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
@@ -152,7 +156,7 @@ def check_revision(repository: str, revision: str, recheck_days: float, full_rec
 def sync(repository: str, source_repository: str, workers: int, deploy_span: float,
          max_time_limit: Optional[float], recheck_days: float, full_recheck_days: float,
          max_shows: Optional[int], only: Optional[List[int]], counts_file: Optional[str], dry_run: bool,
-         output_dir: Optional[str], max_consecutive_errors: int, private: bool):
+         output_dir: Optional[str], max_consecutive_errors: int, private: bool, max_commit_failures: int = 6):
     configure_hf_http_backend()
     config = load_llm_config()
     sources = Sources(config)
@@ -236,7 +240,10 @@ def sync(repository: str, source_repository: str, workers: int, deploy_span: flo
                        if batch['shows'] else f'Refresh pages, {total} of {len(shows)} shows done')
             logging.info(f'COMMIT ({reason}): {message}; {len(plan["changed"])} changed, '
                          f'{len(plan["deleted"])} deleted files.')
-            oid = remote.commit(snapshot.files, plan, message)
+            try:
+                oid = remote.commit(snapshot.files, plan, message)
+            except Exception as err:
+                raise CommitFailed(repr(err)[:300]) from err
             if oid:  # the hub's state is the truth, covers that this commit deleted must not be assumed present
                 covers.remote_paths = remote.paths('covers/')
             elif dry_run:
@@ -250,11 +257,12 @@ def sync(repository: str, source_repository: str, workers: int, deploy_span: flo
 
         pending = iter(todo)
         inflight: Dict = {}
-        errors = consecutive = 0
+        errors = consecutive = commit_failures = 0
         stop = False
 
         def refill(pool):
-            while not stop and len(inflight) < workers * 2:
+            # a commit blocks this loop for minutes; shows queued beyond the running ones keep the workers busy
+            while not stop and len(inflight) < workers * 3:
                 item = next(pending, None)
                 if item is None:
                     return
@@ -283,10 +291,28 @@ def sync(repository: str, source_repository: str, workers: int, deploy_span: flo
                         stop = True
                         logging.info('Time limit reached, stop scheduling; the rest waits for the next run.')
                     if state['dirty'] and time.time() - state['last_deploy'] >= deploy_span:
-                        deploy('interval')
+                        try:
+                            deploy('interval')
+                            commit_failures = 0
+                        except CommitFailed as err:
+                            # the results are still in memory: try again after the next interval
+                            commit_failures += 1
+                            state['last_deploy'] = time.time()
+                            logging.error(f'Commit failed ({commit_failures} in a row), will retry: {err}')
+                            if commit_failures >= max_commit_failures and not stop:
+                                stop, failed = True, True
+                                logging.error('The hub keeps refusing commits, stop scheduling.')
                     refill(pool)
             if state['dirty']:
-                deploy('final')
+                for attempt in range(1, 4):  # the last results are only in memory: do not give up at once
+                    try:
+                        deploy('final')
+                        break
+                    except CommitFailed as err:
+                        logging.error(f'Final commit failed ({attempt}/3): {err}')
+                        time.sleep(60 * attempt)
+                else:
+                    failed = True
         except AuditFailed as err:
             logging.error(str(err))
             failed = True
