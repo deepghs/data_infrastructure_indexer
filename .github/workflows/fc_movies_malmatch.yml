@@ -45,8 +45,8 @@ on:
   # language model anything, and commits nothing when the verdicts did not change (see
   # inf/fancaps/movies/malmatch.py). Runs never overlap: the concurrency group queues a second one behind the
   # first.
-  # schedule:
-  #   - cron: '47 4 * * 1'
+  schedule:
+    - cron: '47 4 * * 1'
 
 concurrency:
   group: fc-movies-malmatch
