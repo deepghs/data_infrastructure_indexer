@@ -1210,6 +1210,8 @@ fabric.properties
 /docs/source/**/*.result.ipynb
 /cartpole_dqn_*
 /inf/**/*.json
+# hand reviewed verdicts of the movies MAL match are source data, see inf/fancaps/movies/review.py
+!/inf/fancaps/movies/reviewed.json
 /inf/**/*.yaml
 /inf/**/*.yml
 /extra
