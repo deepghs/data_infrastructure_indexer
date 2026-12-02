@@ -64,6 +64,7 @@ MAL_ANIME_SCHEMA = pa.schema([
     ('year', pa.int32()),
     ('season', pa.string()),
     ('duration_sec', pa.int32()),
+    ('studios', pa.list_(pa.struct([('studio_id', pa.int64()), ('name', pa.string()), ('url', pa.string())]))),
     ('cover_path', pa.string()),
     ('cover_sha256', pa.string()),
     ('cover_source_url', pa.string()),
@@ -139,15 +140,29 @@ class Tables:
     def read(cls, directory: str) -> 'Tables':
         loaded = {}
         for name, schema in SCHEMAS.items():
-            table = pq.read_table(os.path.join(directory, FILES[name]))
-            if table.schema != schema:
-                raise ValueError(f'{FILES[name]} does not have the expected schema')
-            loaded[name] = table.to_pylist()
+            loaded[name] = conform(pq.read_table(os.path.join(directory, FILES[name])), schema, FILES[name]).to_pylist()
         return cls(**loaded)
 
     @classmethod
     def empty(cls) -> 'Tables':
         return cls([], [], [], [])
+
+
+def conform(table: pa.Table, schema: pa.Schema, name: str) -> pa.Table:
+    """``table`` in the shape of ``schema``. A column the table lacks is read as null, so a commit written before
+    the column existed can still be read and resumed from; a column this code does not know is an error, it
+    would be lost on the next write."""
+    unknown = [c for c in table.column_names if c not in schema.names]
+    if unknown:
+        raise ValueError(f'{name} has columns this version does not know: {unknown}')
+    columns = []
+    for field in schema:
+        if field.name in table.column_names:
+            column = table[field.name]
+            columns.append(column if column.type == field.type else column.cast(field.type))
+        else:
+            columns.append(pa.nulls(table.num_rows, field.type))
+    return pa.Table.from_arrays(columns, schema=schema)
 
 
 def _pairs(pairs: Optional[List[list]]) -> List[dict]:
@@ -194,7 +209,9 @@ def mal_records(entry: dict, fetched_at: str) -> tuple:
         title=entry.get('title'), title_english=entry.get('english'), title_japanese=entry.get('japanese'),
         type=entry.get('type'), episodes=entry.get('episodes'), status=entry.get('status'),
         aired_from=entry.get('aired_from') or None, aired_to=entry.get('aired_to') or None, year=entry.get('year'),
-        season=entry.get('season'), duration_sec=entry.get('duration_sec'), cover_path=None, cover_sha256=None,
+        season=entry.get('season'), duration_sec=entry.get('duration_sec'),
+        studios=[dict(studio_id=s['id'], name=s['name'], url=s['url']) for s in entry.get('studios') or []],
+        cover_path=None, cover_sha256=None,
         cover_source_url=entry.get('cover_url'), fetched_at=fetched_at)
     episodes = [dict(mal_anime_id=entry['mal_id'], mal_episode_id=e['n'], title=e.get('title'),
                      title_japanese=e.get('title_japanese'), aired=e.get('aired') or None,
@@ -241,6 +258,13 @@ class Store:
                              cover_sha256=anime.get('cover_sha256') or old['cover_sha256'])
         self.anime[anime['mal_id']] = anime
         self.anime_episodes[anime['mal_id']] = episodes
+
+    def put_anime_row(self, anime: dict):
+        """Refresh the metadata row of an entry the store already holds, keeping its episodes and its cover."""
+        old = self.anime[anime['mal_id']]
+        keep = {k: old[k] for k in ('cover_path', 'cover_sha256')} \
+            if old.get('cover_source_url') == anime.get('cover_source_url') else {}
+        self.anime[anime['mal_id']] = dict(anime, **keep)
 
     def set_cover(self, mal_id: int, path: Optional[str], sha256: Optional[str]):
         if mal_id in self.anime:

@@ -12,7 +12,7 @@ from inf.fancaps.mal.tables import Store, cover_path
 def _anime(mal_id, title, **extra):
     row = dict(mal_id=mal_id, mal_url=f'https://myanimelist.net/anime/{mal_id}/X', title=title, title_english=title,
                title_japanese=None, type='TV', episodes=2, status='Finished Airing', aired_from='2024-01-01',
-               aired_to='2024-03-01', year=2024, season='winter', duration_sec=1440, cover_path=None,
+               aired_to='2024-03-01', year=2024, season='winter', duration_sec=1440, studios=[], cover_path=None,
                cover_sha256=None, cover_source_url=None, fetched_at='2026-12-01T00:00:00Z')
     row.update(extra)
     return row
@@ -323,3 +323,244 @@ class TestEpisodeSections:
         store.put_anime(_anime(1, 'First'), [])
         page = render_site(store.tables(), RENDER_META)[show_path(21)]
         assert 'Not mapped yet' not in page and page.count('\n### ') == 1
+
+
+@pytest.mark.unittest
+class TestYearbook:
+    """One row per year on the dataset card, one page per year in the form of the latest shows table."""
+
+    @pytest.fixture()
+    def yearly(self):
+        store = Store()
+        store.put_show(*_show(10, 'Twenty', ['exact', 'exact'], [1]))
+        store.put_show(*_show(11, 'Franchise', ['exact'], [2, 3]))  # earliest entry (2019) decides, not 2024
+        store.put_show(*_show(12, 'Hinted', ['unresolved'], [], candidates=[3], note='hint'))  # candidate year
+        store.put_show(*_show(13, 'Old Tagged (2011)', ['unresolved'], []))  # year tag of the title
+        store.put_show(*_show(14, 'Nothing Known', ['unresolved'], []))
+        store.put_anime(_anime(1, 'One', aired_from='2020-03-01'), [])
+        store.put_anime(_anime(2, 'Two', aired_from='2024-06-01'), [])
+        store.put_anime(_anime(3, 'Three', aired_from='2019-01-01'), [])
+        tables = store.tables()
+        return tables, render_site(tables, RENDER_META)
+
+    def test_a_show_is_filed_under_the_earliest_year_it_can_be_dated_to(self, yearly):
+        tables, _ = yearly
+        index = Index(tables, RENDER_META)
+        assert {y: [b['fancaps_bangumi_id'] for b in s] for y, s in index.by_year.items()} == {
+            2020: [10], 2019: [11, 12], 2011: [13], None: [14]}
+        assert index.years == [2020, 2019, 2011, None]
+
+    def test_the_card_has_one_row_per_year_newest_first_unknown_last(self, yearly):
+        _, files = yearly
+        card = files['README.md']
+        section = card.split('## Yearbook', 1)[1].split('## Browse', 1)[0]
+        rows = [line for line in section.splitlines() if line.startswith('| **')]
+        assert [r.split('**')[1] for r in rows] == ['2020', '2019', '2011', 'Unknown']
+        # 2019: two shows (one exact, one hinted and unresolved), 2 episodes, 1 exact, 1400 screenshots
+        assert rows[1].startswith('| **2019** | 2 | 1 | 1 | 2 | 1 (50.0%) | 1,400 |')
+
+    def test_every_row_links_to_the_page_of_its_year(self, yearly):
+        _, files = yearly
+        card = files['README.md']
+        assert '[details](https://hub.example/datasets/org/target/blob/main/years/2019.md)' in card
+        assert '[details](https://hub.example/datasets/org/target/blob/main/years/unknown.md)' in card
+        assert {'years/2020.md', 'years/2019.md', 'years/2011.md', 'years/unknown.md'} <= set(files)
+
+    def test_a_year_page_lists_its_shows_in_the_form_of_the_latest_table_with_the_same_details_links(self, yearly):
+        from inf.fancaps.mal.render import SHOW_TABLE_HEAD
+        _, files = yearly
+        page = files['years/2019.md']
+        assert SHOW_TABLE_HEAD[0] in page and SHOW_TABLE_HEAD[1] in page
+        for bid in (11, 12):  # the very link the dataset card and the show lists use for a show
+            assert f'[details](https://hub.example/datasets/org/target/blob/main/shows/000/{bid}.md)' in page
+        assert page.index('Franchise') < page.index('Hinted')  # same first air date: the lower Fancaps id first
+
+    def test_the_shows_of_a_year_are_in_air_order(self):
+        store = Store()
+        store.put_show(*_show(30, 'Autumn', ['exact'], [1]))
+        store.put_show(*_show(31, 'Winter', ['exact'], [2]))
+        store.put_anime(_anime(1, 'A', aired_from='2022-10-01'), [])
+        store.put_anime(_anime(2, 'B', aired_from='2022-01-01'), [])
+        page = render_site(store.tables(), RENDER_META)['years/2022.md']
+        assert page.index('Winter') < page.index('Autumn')
+
+    def test_year_pages_link_to_the_neighbouring_years_and_back_to_the_card(self, yearly):
+        _, files = yearly
+        page = files['years/2019.md']
+        assert '[⬅ dataset card](https://hub.example/datasets/org/target/blob/main/README.md)' in page
+        assert '[‹ 2011](https://hub.example/datasets/org/target/blob/main/years/2011.md)' in page
+        assert '[2020 ›](https://hub.example/datasets/org/target/blob/main/years/2020.md)' in page
+        oldest = files['years/2011.md']
+        assert '[‹ ' not in oldest and '[2019 ›](' in oldest  # nothing older than the oldest year
+
+    def test_a_year_that_loses_all_its_shows_leaves_no_page_behind(self, yearly, tmp_path):
+        tables, _ = yearly
+        store = Store.from_tables(tables)
+        del store.bangumi[13], store.episodes[13]
+        files = render_site(store.tables(), RENDER_META)
+        assert 'years/2011.md' not in files
+
+
+def _studio(studio_id, name):
+    return dict(studio_id=studio_id, name=name, url=f'https://myanimelist.net/anime/producer/{studio_id}/S')
+
+
+@pytest.mark.unittest
+class TestStudios:
+    """A studio index in the manner of the yearbook, every show under each studio credited on its entries."""
+
+    @pytest.fixture()
+    def credited(self):
+        kyoani, jc, sunrise = _studio(2, 'Kyoto Animation'), _studio(7, 'J.C.Staff'), _studio(14, 'Sunrise')
+        store = Store()
+        store.put_show(*_show(10, 'Solo', ['exact', 'exact'], [1]))
+        store.put_show(*_show(11, 'Two studios', ['exact'], [2, 3]))  # entries by different studios
+        store.put_show(*_show(12, 'Another by Kyoto', ['exact'], [4]))
+        store.put_show(*_show(13, 'Hint only', ['unresolved'], [], candidates=[1]))  # candidates are not credited
+        store.put_anime(_anime(1, 'One', aired_from='2020-01-01', studios=[kyoani]), [])
+        store.put_anime(_anime(2, 'Two', aired_from='2021-01-01', studios=[jc]), [])
+        store.put_anime(_anime(3, 'Three', aired_from='2019-01-01', studios=[kyoani, sunrise]), [])
+        store.put_anime(_anime(4, 'Four', aired_from='2022-01-01', studios=[kyoani]), [])
+        tables = store.tables()
+        return tables, render_site(tables, RENDER_META), Index(tables, RENDER_META)
+
+    def test_a_show_is_listed_under_every_studio_credited_on_a_matched_entry(self, credited):
+        _, _, index = credited
+        assert {i: [b['fancaps_bangumi_id'] for b in s['shows']] for i, s in index.studios.items()} == {
+            2: [12, 10, 11], 7: [11], 14: [11]}  # latest first (2022, 2020, 2019); 13 has only a candidate
+
+    def test_studios_are_ordered_by_their_number_of_shows_then_name(self, credited):
+        _, _, index = credited
+        assert index.studio_order == [2, 7, 14]  # Kyoto (3 shows), then J.C.Staff and Sunrise (1 each, by name)
+
+    def test_the_card_has_a_studio_table_linking_to_the_studio_pages(self, credited):
+        _, files, _ = credited
+        section = files['README.md'].split('## Studios', 1)[1].split('## Browse', 1)[0]
+        rows = [line for line in section.splitlines() if line.startswith('| [')]
+        assert rows[0].startswith('| [Kyoto Animation](https://myanimelist.net/anime/producer/2/S) | 3 | 3 | 0 | 4 |')
+        assert '[details](https://hub.example/datasets/org/target/blob/main/studios/2.md)' in rows[0]
+        assert 'studios/README.md' in section and 'of 3' in section
+
+    def test_the_index_lists_every_studio_and_each_has_a_page_in_the_form_of_the_latest_table(self, credited):
+        from inf.fancaps.mal.render import SHOW_TABLE_HEAD
+        _, files, _ = credited
+        assert all(f'[{n}](https://myanimelist.net/anime/producer/' in files['studios/README.md']
+                   for n in ('Kyoto Animation', 'J.C.Staff', 'Sunrise'))
+        page = files['studios/2.md']
+        assert SHOW_TABLE_HEAD[0] in page and '# Kyoto Animation' in page
+        assert page.index('Another by Kyoto') < page.index('Solo') < page.index('Two studios')
+        for bid in (10, 11, 12):  # the same details links as the dataset card
+            assert f'blob/main/shows/000/{bid}.md)' in page
+        assert 'Hint only' not in page and {'studios/7.md', 'studios/14.md'} <= set(files)
+
+    def test_the_show_page_names_the_studios_of_each_entry_with_links_to_their_pages(self, credited):
+        _, files, _ = credited
+        page = files[show_path(11)]
+        assert '| studios |' in page
+        assert '[Kyoto Animation](https://hub.example/datasets/org/target/blob/main/studios/2.md), ' in page
+        assert '[J.C.Staff](https://hub.example/datasets/org/target/blob/main/studios/7.md)' in page
+
+    def test_entries_without_studios_do_not_break_anything(self):
+        store = Store()
+        store.put_show(*_show(10, 'Legacy', ['exact'], [1]))
+        store.put_anime(_anime(1, 'One', studios=None), [])  # written before studios were recorded
+        files = render_site(store.tables(), RENDER_META)
+        assert 'studios/README.md' in files and '0 studios' in files['studios/README.md']
+
+
+@pytest.mark.unittest
+class TestMigration:
+    def test_a_table_without_the_studios_column_is_read_with_nulls(self, store, tmp_path):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from inf.fancaps.mal.tables import Tables
+        store.tables().write(str(tmp_path))
+        old = pq.read_table(str(tmp_path / 'mal_anime.parquet')).drop(['studios'])
+        pq.write_table(old, str(tmp_path / 'mal_anime.parquet'))
+        loaded = Tables.read(str(tmp_path))
+        assert all(r['studios'] is None for r in loaded.mal_anime) and len(loaded.mal_anime) == 3
+        assert isinstance(old, pa.Table)
+
+    def test_a_column_this_version_does_not_know_is_refused(self, store, tmp_path):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from inf.fancaps.mal.tables import Tables
+        store.tables().write(str(tmp_path))
+        table = pq.read_table(str(tmp_path / 'mal_anime.parquet'))
+        pq.write_table(table.append_column('from_the_future', pa.array([1] * table.num_rows)),
+                       str(tmp_path / 'mal_anime.parquet'))
+        with pytest.raises(ValueError, match='from_the_future'):
+            Tables.read(str(tmp_path))
+
+    def test_refreshing_an_entry_row_keeps_its_episodes_and_its_cover(self):
+        store = Store()
+        episodes = [dict(mal_anime_id=1, mal_episode_id=1, title='Pilot')]
+        store.put_anime(_anime(1, 'Old title', cover_path='covers/000/1.jpg', cover_sha256='abc',
+                               cover_source_url='https://cdn.myanimelist.net/a.jpg', studios=None), episodes)
+        store.put_anime_row(_anime(1, 'New title', cover_source_url='https://cdn.myanimelist.net/a.jpg',
+                                   studios=[_studio(2, 'Kyoto Animation')]))
+        row = store.anime[1]
+        assert row['title'] == 'New title' and row['studios'][0]['name'] == 'Kyoto Animation'
+        assert row['cover_path'] == 'covers/000/1.jpg' and row['cover_sha256'] == 'abc'
+        assert store.anime_episodes[1] == episodes
+
+    def test_a_new_cover_source_drops_the_old_cover(self):
+        store = Store()
+        store.put_anime(_anime(1, 'A', cover_path='covers/000/1.jpg', cover_sha256='abc',
+                               cover_source_url='https://cdn.myanimelist.net/a.jpg'), [])
+        store.put_anime_row(_anime(1, 'A', cover_source_url='https://cdn.myanimelist.net/b.jpg'))
+        assert store.anime[1]['cover_path'] is None
+
+    def test_the_audit_rejects_a_malformed_studio(self, store):
+        from inf.fancaps.mal.audit import check_tables
+        tables = store.tables()
+        tables.mal_anime[0]['studios'] = [dict(studio_id=5, name='', url='https://myanimelist.net/anime/producer/5/S'),
+                                          dict(studio_id=6, name='Bad', url='https://evil.example/6')]
+        problems = check_tables(tables)
+        assert sum('malformed studio' in p for p in problems) == 2
+
+
+@pytest.mark.unittest
+class TestDrift:
+    """The pages are a function of the tables; the hub holding anything else means one of them was edited."""
+
+    @pytest.fixture()
+    def hub(self, store):
+        import hashlib
+        tables = store.tables()
+        remote = {}
+        for path, text in render_site(tables, RENDER_META).items():
+            data = text.encode()
+            remote[path] = dict(sha1=hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest(), sha256=None)
+        return tables, remote
+
+    def test_pages_that_match_their_tables_are_not_drift(self, hub):
+        from inf.fancaps.mal.snapshot import drifted_pages
+        tables, remote = hub
+        assert drifted_pages(tables, RENDER_META, remote) == []
+
+    def test_an_edited_table_is_found_through_the_pages_that_no_longer_match(self, hub):
+        from inf.fancaps.mal.snapshot import drifted_pages
+        tables, remote = hub
+        tables.bangumi[0]['exact_episodes'] += 0
+        next(e for e in tables.episodes if e['status'] == 'exact')['status'] = 'unresolved'
+        tables.bangumi[-1]['status'] = 'unresolved'
+        drift = drifted_pages(tables, RENDER_META, remote)
+        assert 'README.md' in drift and show_path(tables.bangumi[-1]['fancaps_bangumi_id']) in drift
+
+    def test_a_page_edited_by_hand_is_drift(self, hub):
+        from inf.fancaps.mal.snapshot import drifted_pages
+        tables, remote = hub
+        remote[show_path(10)] = dict(sha1='0' * 40, sha256=None)
+        assert drifted_pages(tables, RENDER_META, remote) == [show_path(10)]
+
+    def test_a_missing_page_and_a_stray_page_are_drift_but_other_files_are_not(self, hub):
+        from inf.fancaps.mal.snapshot import drifted_pages
+        tables, remote = hub
+        del remote['attention/README.md']
+        remote['shows/000/9999.md'] = dict(sha1='1' * 40, sha256=None)
+        remote['studios/777.md'] = dict(sha1='2' * 40, sha256=None)
+        remote['bangumi.parquet'] = dict(sha1='3' * 40, sha256='4' * 64)
+        remote['covers/000/1.jpg'] = dict(sha1='5' * 40, sha256=None)
+        assert drifted_pages(tables, RENDER_META, remote) == ['attention/README.md', 'shows/000/9999.md',
+                                                              'studios/777.md']

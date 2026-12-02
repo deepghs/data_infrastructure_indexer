@@ -7,15 +7,16 @@ files alone that they belong together.
 import hashlib
 import os
 import shutil
-from typing import Dict, NamedTuple, Set
+from typing import Dict, List, NamedTuple, Set
 
+from .remote import same_content
 from .render import render_site, summarize
 from .tables import PIPELINE_VERSION, Store, Tables, dump_json
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 #: Top-level paths this module owns and rewrites on every snapshot; ``covers/`` is managed separately.
-GENERATED_ROOTS = ('README.md', 'attention', 'shows', 'bangumi.parquet', 'episodes.parquet', 'mal_anime.parquet',
-                   'mal_episodes.parquet', 'meta.json')
+GENERATED_ROOTS = ('README.md', 'attention', 'shows', 'years', 'studios', 'bangumi.parquet', 'episodes.parquet',
+                   'mal_anime.parquet', 'mal_episodes.parquet', 'meta.json')
 
 
 class Snapshot(NamedTuple):
@@ -77,3 +78,23 @@ def build_snapshot(store: Store, tree: str, render_meta: dict, cover_files: Dict
         else:
             raise FileNotFoundError(f'cover {path} is referenced but exists neither locally nor in the repository')
     return Snapshot(files=files, keep=keep, tables=tables, meta=meta)
+
+
+def drifted_pages(tables: Tables, render_meta: dict, remote_files: Dict[str, dict]) -> List[str]:
+    """The pages on the hub that are not what ``tables`` render to now.
+
+    The pages of a commit are a function of its tables, so any difference means something changed one of the
+    two without the other: a table edited by hand, a page edited by hand, or the rendering changed without its
+    version being raised. A run that finds drift rewrites every page.
+    """
+    rendered = render_site(tables, render_meta)
+    drift = []
+    for path, text in rendered.items():
+        data = text.encode('utf-8')
+        local = dict(sha1=hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest(),
+                     sha256=hashlib.sha256(data).hexdigest())
+        if path not in remote_files or not same_content(local, remote_files[path]):
+            drift.append(path)
+    owned = {name for name in GENERATED_ROOTS if not name.endswith(('.parquet', '.json'))}
+    drift += [p for p in remote_files if p.endswith('.md') and p not in rendered and p.split('/')[0] in owned]
+    return sorted(drift)

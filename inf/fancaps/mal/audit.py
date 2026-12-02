@@ -128,6 +128,11 @@ def check_tables(tables: Tables) -> List[str]:
     for r in tables.mal_anime:
         if not host_in(r['mal_url'], MAL_HOSTS):
             problems.append(f'MAL {r["mal_id"]}: mal_url is not on MyAnimeList')
+    for r in tables.mal_anime:
+        for s in r['studios'] or []:  # None is an entry written before studios were recorded, [] one without any
+            if not s['studio_id'] or not s['studio_id'] > 0 or not (s['name'] or '').strip() \
+                    or not host_in(s['url'], MAL_HOSTS):
+                problems.append(f'MAL {r["mal_id"]}: malformed studio {s}')
     for r in tables.mal_episodes:
         if r['url'] is not None and not host_in(r['url'], MAL_HOSTS):
             problems.append(f'MAL {r["mal_anime_id"]} episode {r["mal_episode_id"]}: url is not on MyAnimeList')

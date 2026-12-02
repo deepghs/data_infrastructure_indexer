@@ -12,11 +12,13 @@ from huggingface_hub import hf_hub_url
 
 from .safety import safe_link_target
 from .tables import EVIDENCE, STATUS_ORDER, Tables
+from .text import title_year
 
 #: Bumped when the pages change shape, so a run rewrites every page of an older render.
-RENDER_VERSION = 3
+RENDER_VERSION = 5
 REVISION = 'main'
 LATEST_SHOWS = 30
+TOP_STUDIOS = 30
 SHOWS_PER_PAGE = 100
 ATTENTION_MAX = 500
 _COVER_WIDTH = 56
@@ -43,6 +45,36 @@ def show_path(bangumi_id: int) -> str:
 
 def page_path(number: int) -> str:
     return f'shows/pages/{number:04d}.md'
+
+
+def year_path(year: Optional[int]) -> str:
+    return f'years/{year}.md' if year else 'years/unknown.md'
+
+
+def studio_path(studio_id: int) -> str:
+    return f'studios/{studio_id}.md'
+
+
+def entry_year(row: dict) -> Optional[int]:
+    """The year a MAL entry first aired, else its season year."""
+    if row.get('aired_from'):
+        return int(row['aired_from'][:4])
+    return row.get('year')
+
+
+def show_year(b: dict, anime: Dict[int, dict]) -> Optional[int]:
+    """The year a show is filed under: the earliest year its matched MAL entries first aired, else that of its
+    candidates, else a year tag in the Fancaps title, else None."""
+    for ids in (b['mal_ids'], b['candidate_mal_ids']):
+        years = [y for y in (entry_year(anime[i]) for i in ids) if y]
+        if years:
+            return min(years)
+    return title_year(b['fancaps_title'])
+
+
+def first_aired(b: dict, anime: Dict[int, dict]) -> str:
+    dates = [d for d in (anime[i].get('aired_from') for i in (b['mal_ids'] or b['candidate_mal_ids'])) if d]
+    return min(dates) if dates else '9999'
 
 
 def esc(text: Optional[str]) -> str:
@@ -100,6 +132,28 @@ class Index:
             self.episodes.setdefault(row['fancaps_bangumi_id'], []).append(row)
         for rows in self.episodes.values():
             rows.sort(key=lambda r: r['position'])
+        # the yearbook: shows by year, each year in air order
+        self.by_year: Dict[Optional[int], List[dict]] = {}
+        for b in tables.bangumi:
+            self.by_year.setdefault(show_year(b, self.anime), []).append(b)
+        for shows in self.by_year.values():
+            shows.sort(key=lambda b: (first_aired(b, self.anime), b['fancaps_bangumi_id']))
+        # studios: every show is listed under each studio credited on any of its matched entries
+        self.studios: Dict[int, dict] = {}
+        for b in tables.bangumi:
+            credited = {}
+            for mal_id in b['mal_ids']:
+                for s in self.anime[mal_id].get('studios') or []:
+                    credited.setdefault(s['studio_id'], s)
+            for studio_id, s in credited.items():
+                self.studios.setdefault(studio_id, dict(id=studio_id, name=s['name'], url=s['url'], shows=[]))
+                self.studios[studio_id]['shows'].append(b)
+        for studio in self.studios.values():  # a studio's own page lists its latest work first
+            studio['shows'].sort(key=lambda b: (first_aired(b, self.anime), b['fancaps_bangumi_id']), reverse=True)
+        self.studio_order: List[int] = sorted(
+            self.studios, key=lambda i: (-len(self.studios[i]['shows']), self.studios[i]['name'].casefold(), i))
+        self.years: List[Optional[int]] = sorted((y for y in self.by_year if y), reverse=True) + (
+            [None] if None in self.by_year else [])
 
     # Every link in a page is absolute. The hub's renderer leaves relative links alone (the browser then resolves
     # them against the address of the single-page app, which leads nowhere) and resolves images against the
@@ -160,8 +214,26 @@ def show_row(b: dict, index: Index) -> str:
 SHOW_TABLE_HEAD = ['| | Fancaps | MyAnimeList | Episodes (Fancaps / MAL) | Status | |', '|:--:|:--|:--|:--:|:--|:--|']
 
 
+def _counts_cells(shows: List[dict]) -> str:
+    """Shows, exact shows, the rest, episodes and exact episodes of a group of shows, as table cells."""
+    episodes, exact_eps = sum(b['fancaps_episode_count'] for b in shows), sum(b['exact_episodes'] for b in shows)
+    exact = sum(1 for b in shows if b['status'] == 'exact')
+    return (f'{len(shows):,} | {exact:,} | {len(shows) - exact:,} | {episodes:,} | '
+            f'{exact_eps:,} ({_pct(exact_eps, episodes)})')
+
+
+def _active_years(shows: List[dict], anime: Dict[int, dict]) -> str:
+    years = [y for y in (show_year(b, anime) for b in shows) if y]
+    if not years:
+        return ''
+    return str(min(years)) if min(years) == max(years) else f'{min(years)}–{max(years)}'
+
+
 # --- counts ------------------------------------------------------------------------------------------
 def summarize(tables: Tables) -> dict:
+    anime = {r['mal_id']: r for r in tables.mal_anime}
+    studio_ids = {s['studio_id'] for b in tables.bangumi for i in b['mal_ids']
+                  for s in anime[i].get('studios') or []}
     shows = Counter(b['status'] for b in tables.bangumi)
     episodes = Counter(e['status'] for e in tables.episodes)
     evidence = Counter(e['evidence'] for e in tables.episodes if e['status'] == 'exact')
@@ -169,6 +241,7 @@ def summarize(tables: Tables) -> dict:
         shows=len(tables.bangumi), episodes=len(tables.episodes), shows_by_status=dict(shows),
         episodes_by_status=dict(episodes), evidence=dict(evidence), mal_anime=len(tables.mal_anime),
         mal_episodes=len(tables.mal_episodes), covers=sum(1 for r in tables.mal_anime if r['cover_path']),
+        studios=len(studio_ids),
         images=sum(b['fancaps_image_count'] for b in tables.bangumi))
 
 
@@ -218,8 +291,26 @@ def render_root(tables: Tables, index: Index, meta: dict) -> str:
     ] + SHOW_TABLE_HEAD
     for b in tables.bangumi[:LATEST_SHOWS]:
         lines.append(show_row(b, index))
+    lines += ['', '## Yearbook', '',
+              'Every show filed under the year its earliest matched MyAnimeList entry first aired (a show with no '
+              'match yet is filed under its candidates, or under the year in its Fancaps title). A year opens a '
+              'page with all of its shows, in air order, in the same form as the table above.', '',
+              '| Year | Shows | ✅ Exact | Not fully exact | Episodes | Exact episodes | 📷 Screenshots | |',
+              '|:--|--:|--:|--:|--:|--:|--:|:--|']
+    for year in index.years:
+        shows = index.by_year[year]
+        lines.append(f'| **{year or "Unknown"}** | {_counts_cells(shows)} | '
+                     f'{sum(b["fancaps_image_count"] for b in shows):,} | '
+                     f'{link("details", index.page(year_path(year)))} |')
+    lines += ['', '## Studios', '',
+              f'The {min(TOP_STUDIOS, len(index.studio_order))} studios with the most shows, of '
+              f'{len(index.studio_order):,}. A show is listed under every studio credited on any of its matched '
+              f'MyAnimeList entries. All of them are on [the studio index]({index.page("studios/README.md")}); a '
+              f'studio opens a page with all of its shows, latest first, in the same form as the table above.', '']
+    lines += _studio_table(index, index.studio_order[:TOP_STUDIOS])
     lines += ['', '## Browse', '',
               f'- [All shows]({index.page("shows/README.md")}), newest first, a hundred to a page',
+              f'- [Studios]({index.page("studios/README.md")}): every studio with its shows',
               f'- [Needs attention]({index.page("attention/README.md")}): partial, unresolved and not-on-MAL shows', '',
               '## Tables', '',
               '| file | one row per | key columns |', '|:--|:--|:--|',
@@ -265,6 +356,12 @@ def render_root(tables: Tables, index: Index, meta: dict) -> str:
     return '\n'.join(lines) + '\n'
 
 
+def _studio_links(entry: dict, index: Index) -> str:
+    """The studios of an entry, each linking to its page here."""
+    return ', '.join(link(s['name'], index.page(studio_path(s['studio_id']))) for s in entry.get('studios') or []
+                     if s['studio_id'] in index.studios)
+
+
 def render_show(b: dict, index: Index) -> str:
     lines = [f'# {esc(b["fancaps_title"])}', '',
              f'[⬅ all shows]({index.page("shows/README.md")}) · [dataset card]({index.page("README.md")}) · '
@@ -278,13 +375,14 @@ def render_show(b: dict, index: Index) -> str:
     lines += ['', '## MyAnimeList entries', '']
     entries = [(i, 'matched') for i in b['mal_ids']] + [(i, 'candidate') for i in b['candidate_mal_ids']]
     if entries:
-        lines += ['| | entry | facts | aired | MAL status | role |', '|:--:|:--|:--|:--|:--|:--|']
+        lines += ['| | entry | facts | studios | aired | MAL status | role |', '|:--:|:--|:--|:--|:--|:--|:--|']
         for mal_id, role in entries:
             row = index.anime[mal_id]
             aired = ' → '.join(x for x in (row.get('aired_from'), row.get('aired_to')) if x)
             lines.append(f'| {cover_img(row, index, _DETAIL_COVER_WIDTH)} | '
                          f'{link(anime_title(row), row["mal_url"])}<br><sub>MAL {mal_id}</sub> | '
-                         f'{esc(anime_facts(row))} | {esc(aired)} | {esc(row.get("status"))} | {role} |')
+                         f'{esc(anime_facts(row))} | {_studio_links(row, index)} | {esc(aired)} | '
+                         f'{esc(row.get("status"))} | {role} |')
     else:
         lines.append('MyAnimeList has no entry for this show (yet).')
     lines += ['', '## Episodes']
@@ -389,11 +487,75 @@ def render_attention(tables: Tables, index: Index) -> str:
     return '\n'.join(lines) + '\n'
 
 
+def _studio_table(index: Index, studio_ids: List[int]) -> List[str]:
+    lines = ['| Studio | Shows | ✅ Exact | Not fully exact | Episodes | Exact episodes | Active | |',
+             '|:--|--:|--:|--:|--:|--:|:--|:--|']
+    for studio_id in studio_ids:
+        studio = index.studios[studio_id]
+        lines.append(f'| {link(studio["name"], studio["url"])} | {_counts_cells(studio["shows"])} | '
+                     f'{_active_years(studio["shows"], index.anime)} | '
+                     f'{link("details", index.page(studio_path(studio_id)))} |')
+    return lines
+
+
+def render_studios(index: Index) -> Dict[str, str]:
+    """``studios/README.md`` with every studio, and one page per studio in the form of the latest shows table."""
+    files = {}
+    root = 'studios/README.md'
+    files[root] = '\n'.join(
+        ['# Studios', '', f'[⬅ dataset card]({index.page("README.md")})', '',
+         f'{len(index.studio_order):,} studios, the one with the most shows first. A show is listed under every '
+         f'studio credited on any of its matched MyAnimeList entries; shows that are not matched yet have no studio.',
+         ''] + _studio_table(index, index.studio_order)) + '\n'
+    for studio_id in index.studio_order:
+        studio = index.studios[studio_id]
+        shows = studio['shows']
+        counts = Counter(b['status'] for b in shows)
+        episodes, exact_eps = sum(b['fancaps_episode_count'] for b in shows), sum(b['exact_episodes'] for b in shows)
+        lines = [f'# {esc(studio["name"])}', '',
+                 f'[⬅ dataset card]({index.page("README.md")}) · [all studios]({index.page(root)}) · '
+                 f'[on MyAnimeList]({safe_link_target(studio["url"]) or index.page(root)})', '',
+                 f'{len(shows):,} shows, {episodes:,} episodes ({exact_eps:,} exact), latest first. '
+                 + ', '.join(f'{STATUS_LABEL[s]} {counts.get(s, 0):,}' for s in STATUS_ORDER) + '.', ''
+                 ] + SHOW_TABLE_HEAD
+        lines += [show_row(b, index) for b in shows]
+        files[studio_path(studio_id)] = '\n'.join(lines) + '\n'
+    return files
+
+
+def render_years(index: Index) -> Dict[str, str]:
+    """One page per year of the yearbook, in the form of the latest shows table."""
+    files = {}
+    ordered = [y for y in reversed(index.years) if y]  # oldest first
+    for year in index.years:
+        shows = index.by_year[year]
+        src = year_path(year)
+        nav = [f'[⬅ dataset card]({index.page("README.md")})']
+        if year in ordered:
+            at = ordered.index(year)
+            if at > 0:
+                nav.append(f'[‹ {ordered[at - 1]}]({index.page(year_path(ordered[at - 1]))})')
+            if at + 1 < len(ordered):
+                nav.append(f'[{ordered[at + 1]} ›]({index.page(year_path(ordered[at + 1]))})')
+        counts = Counter(b['status'] for b in shows)
+        episodes, exact_eps = sum(b['fancaps_episode_count'] for b in shows), sum(b['exact_episodes'] for b in shows)
+        lines = [f'# Fancaps shows of {year}' if year else '# Fancaps shows of an unknown year', '',
+                 ' · '.join(nav), '',
+                 f'{len(shows):,} shows, {episodes:,} episodes ({exact_eps:,} exact), in air order. '
+                 + ', '.join(f'{STATUS_LABEL[s]} {counts.get(s, 0):,}' for s in STATUS_ORDER) + '.', ''
+                 ] + SHOW_TABLE_HEAD
+        lines += [show_row(b, index) for b in shows]
+        files[src] = '\n'.join(lines) + '\n'
+    return files
+
+
 def render_site(tables: Tables, meta: dict) -> Dict[str, str]:
     """Every markdown page of the repository, as ``{path: text}``."""
     index = Index(tables, meta)
     files = {'README.md': render_root(tables, index, meta), 'attention/README.md': render_attention(tables, index)}
     files.update(render_pages(tables, index))
+    files.update(render_years(index))
+    files.update(render_studios(index))
     for b in tables.bangumi:
         files[show_path(b['fancaps_bangumi_id'])] = render_show(b, index)
     return files

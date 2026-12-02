@@ -26,6 +26,12 @@ def _mal_url(url: Optional[str], mal_id: int) -> str:
     return url if host_in(url, MAL_HOSTS) else f'https://myanimelist.net/anime/{mal_id}'
 
 
+def _studio_url(studio: dict) -> str:
+    """The studio's MyAnimeList page when the mirror points to MyAnimeList, else the canonical one."""
+    url = studio.get('url')
+    return url if host_in(url, MAL_HOSTS) else f'https://myanimelist.net/anime/producer/{studio["mal_id"]}'
+
+
 def compact(x: dict) -> dict:
     """The part of a Jikan anime object this job uses."""
     aired = x.get('aired') or {}
@@ -37,7 +43,8 @@ def compact(x: dict) -> dict:
         episodes=x.get('episodes'), status=x.get('status'),
         aired_from=(aired.get('from') or '')[:10], aired_to=(aired.get('to') or '')[:10],
         year=x.get('year'), season=x.get('season'),
-        studios=[s['name'] for s in x.get('studios') or []][:3],
+        studios=[dict(id=s['mal_id'], name=s['name'], url=_studio_url(s)) for s in x.get('studios') or []
+                 if s.get('mal_id') and s.get('name')],
         duration_sec=parse_duration(x.get('duration')), cover_url=images.get('image_url'),
     )
 
@@ -77,6 +84,18 @@ class Sources:
         if 'error' in value:
             self._cache.discard(key)
         return value
+
+    def entry_summary(self, mal_id: int) -> dict:
+        """The entry without its episode list (one request); ``{'error': ...}`` when unreachable. For refreshing
+        the metadata of entries a run does not match again."""
+        try:
+            COUNTERS.bump('mal_requests')
+            r = request('GET', f'{MAL_API}/anime/{int(mal_id)}/full', self._mal_limiter)
+            if r.status_code != 200:
+                return {'error': f'http {r.status_code}', 'mal_id': mal_id}
+            return compact(r.json().get('data') or {})
+        except RuntimeError as err:
+            return {'error': str(err)[:200], 'mal_id': mal_id}
 
     def _fetch_entry(self, mal_id: int) -> dict:
         try:

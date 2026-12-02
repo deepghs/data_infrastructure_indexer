@@ -56,7 +56,7 @@ from .mal.matcher import match_show
 from .mal.net import COUNTERS
 from .mal.remote import RemoteRepo
 from .mal.render import RENDER_VERSION
-from .mal.snapshot import build_snapshot
+from .mal.snapshot import build_snapshot, drifted_pages
 from .mal.sources import Sources
 from .mal.tables import PIPELINE_VERSION, Store, Tables, bangumi_row, episode_rows, mal_records, referenced_ids
 
@@ -158,7 +158,8 @@ def check_revision(repository: str, revision: str, recheck_days: float, full_rec
 def sync(repository: str, source_repository: str, workers: int, deploy_span: float,
          max_time_limit: Optional[float], recheck_days: float, full_recheck_days: float,
          max_shows: Optional[int], only: Optional[List[int]], counts_file: Optional[str], dry_run: bool,
-         output_dir: Optional[str], max_consecutive_errors: int, private: bool, max_commit_failures: int = 6):
+         output_dir: Optional[str], max_consecutive_errors: int, private: bool, refresh_pages: bool = False,
+         max_commit_failures: int = 6):
     configure_hf_http_backend()
     config = load_llm_config()
     sources = Sources(config)
@@ -178,7 +179,8 @@ def sync(repository: str, source_repository: str, workers: int, deploy_span: flo
 
         state_dir = os.path.join(work, 'state')
         os.makedirs(state_dir, exist_ok=True)
-        store = Store.from_tables(Tables.read(state_dir)) if exists and remote.download_state(state_dir) else Store()
+        state_tables = Tables.read(state_dir) if exists and remote.download_state(state_dir) else None
+        store = Store.from_tables(state_tables) if state_tables else Store()
         logging.info(f'Starting from {len(store.bangumi):,} recorded shows.')
         tree = os.path.join(work, 'tree')
         os.makedirs(tree, exist_ok=True)
@@ -205,6 +207,17 @@ def sync(repository: str, source_repository: str, workers: int, deploy_span: flo
                                        for k, v in identity.items())
         if stale:
             logging.info(f'The pages on the hub were rendered for {previous}, now {identity}: rewriting them.')
+        elif previous and state_tables:
+            # the pages are a function of the tables; if the hub holds pages that are not what its own tables
+            # render to (a table or a page edited by hand, a change of the rendering), rewrite them all
+            drift = drifted_pages(state_tables, previous, remote.files)
+            if drift:
+                logging.info(f'{len(drift):,} pages on the hub are not what its tables render to, for example '
+                             f'{drift[:3]}: rewriting them.')
+                stale = True
+        if refresh_pages and not stale:
+            logging.info('Rewriting every page as requested.')
+            stale = True
         state = {'dirty': stale, 'last_deploy': time.time(), 'snapshot': None}
 
         def work_one(show: dict, h: str) -> dict:
@@ -267,6 +280,29 @@ def sync(repository: str, source_repository: str, workers: int, deploy_span: flo
                 shutil.copytree(tree, output_dir)
             state.update(dirty=False, last_deploy=time.time(), snapshot=snapshot)
             batch.update(shows=0, by_status={})
+
+        # entries written before the studios were recorded get them from the mirror, one request each; this also
+        # refreshes their metadata (status, episode count) without matching any show again
+        legacy = [i for i, row in store.anime.items() if row.get('studios') is None]
+        if legacy:
+            logging.info(f'Refreshing the metadata of {len(legacy):,} entries that have no studios yet.')
+            done = 0
+            with ThreadPoolExecutor(workers) as refresher:
+                for mal_id, entry in zip(legacy, refresher.map(sources.entry_summary, legacy)):
+                    if 'error' in entry:
+                        logging.warning(f'MAL {mal_id} could not be refreshed: {entry["error"]}')
+                        continue
+                    store.put_anime_row(mal_records(entry, _now())[0])
+                    done += 1
+                    state['dirty'] = True
+                    if done % 500 == 0:
+                        logging.info(f'Refreshed {done:,} of {len(legacy):,} entries.')
+            logging.info(f'Refreshed {done:,} entries.')
+            if state['dirty']:
+                try:
+                    deploy('metadata refresh')
+                except CommitFailed as err:
+                    logging.error(f'Commit failed, the refreshed entries stay in memory: {err}')
 
         pending = iter(todo)
         inflight: Dict = {}
@@ -372,10 +408,13 @@ def sync(repository: str, source_repository: str, workers: int, deploy_span: flo
 @click.option('--check-revision', 'check_revision_id', type=str, default=None,
               help='Audit this commit of the repository (a hash, or main) and report what a run resuming '
               'from it would do; matches nothing.')
+@click.option('--refresh-pages', is_flag=True, default=False,
+              help='Rewrite every page from the tables even when nothing else needs doing.')
 @click.option('--dry-run', is_flag=True, default=False, help='Build and audit everything, upload nothing.')
 @click.option('--output-dir', type=str, default=None, help='Copy the files of the last commit here.')
 def cli(repository, source_repository, workers, deploy_span, max_time_limit, recheck_days, full_recheck_days,
-        max_shows, only, counts_file, max_consecutive_errors, public, check_revision_id, dry_run, output_dir):
+        max_shows, only, counts_file, max_consecutive_errors, public, check_revision_id, refresh_pages, dry_run,
+        output_dir):
     logging.try_init_root(logging.INFO)
     if check_revision_id:
         sys.exit(0 if check_revision(repository, check_revision_id, recheck_days, full_recheck_days) else 1)
@@ -383,7 +422,8 @@ def cli(repository, source_repository, workers, deploy_span, max_time_limit, rec
         sync(repository=repository, source_repository=source_repository, workers=workers, deploy_span=deploy_span,
              max_time_limit=max_time_limit, recheck_days=recheck_days, full_recheck_days=full_recheck_days,
              max_shows=max_shows, only=list(only) or None, counts_file=counts_file, dry_run=dry_run,
-             output_dir=output_dir, max_consecutive_errors=max_consecutive_errors, private=not public)
+             output_dir=output_dir, max_consecutive_errors=max_consecutive_errors, private=not public,
+             refresh_pages=refresh_pages)
     except ConfigError as err:
         logging.error(str(err))
         sys.exit(2)
