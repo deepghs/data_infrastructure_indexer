@@ -153,6 +153,9 @@ def render_readme(ledger: Dict[str, dict], table: pa.Table) -> str:
         'and any MyAnimeList type (Movie, OVA, ONA, Special, TV Special). The verdict on **every** movie, taken in '
         'or skipped, with its reason and MyAnimeList ids, is kept in `meta.json`. The anime section is indexed '
         'separately in `deepghs/fancaps_index`.', '',
+        'The cases the judges cannot settle are reviewed by hand: frames of the gallery are looked at to tell which '
+        'film it is, the MyAnimeList site is searched, and the running time is compared. Those verdicts carry the '
+        'method `reviewed`; a reviewed live action film (reason `not_anime`) is discarded for good.', '',
     ]
     if stats['movies']:
         per_movie = _quantiles(stats['per_movie'])

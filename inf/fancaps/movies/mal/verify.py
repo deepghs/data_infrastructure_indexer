@@ -11,7 +11,9 @@ and the checks pass; everything else is stated as it is, never guessed:
 
 ``evidence`` says what backs an exact movie: ``title`` (an entry carries the title nearly verbatim and its year
 fits the year in the title), ``duration`` (the screenshot count matches the MyAnimeList running time, at about
-two screenshots a second), or ``consensus`` (two judges agree and the checks pass, nothing objective beyond).
+two screenshots a second), ``consensus`` (two judges agree and the checks pass, nothing objective beyond), or
+``reviewed`` (the movie was reviewed by hand, see :mod:`inf.fancaps.movies.review`; the evidence of the review
+is in the code repository). A movie reviewed as not anime (live action) gets no row at all.
 """
 import hashlib
 import json
@@ -30,7 +32,7 @@ LENGTH_OK = (0.7, 1.3)
 def input_hash(entry: dict) -> str:
     """Hash of what a row is computed from, so a changed verdict of the index is visible in the table."""
     key = [entry['title'], entry['url'], entry['verdict'], entry['reason'], entry['method'],
-           entry['mal_ids'], entry['candidate_mal_ids'], entry.get('rows') or 0]
+           entry['mal_ids'], entry['candidate_mal_ids'], entry.get('rows') or 0, entry.get('review_note')]
     return hashlib.sha1(json.dumps(key, sort_keys=True).encode('utf-8')).hexdigest()[:16]
 
 
@@ -95,11 +97,14 @@ def title_evidence(title: str, rows: List[dict]) -> bool:
                and row_year(r) is not None and abs(row_year(r) - year) <= 1 for r in rows)
 
 
-def movie_row(movie_id: int, entry: dict, anime: Dict[int, dict]) -> dict:
-    """The row of one movie, a pure function of its ledger entry and of the MAL rows it points to.
+def movie_row(movie_id: int, entry: dict, anime: Dict[int, dict]) -> Optional[dict]:
+    """The row of one movie, a pure function of its ledger entry and of the MAL rows it points to; None for a
+    movie reviewed as not anime, which is left out.
 
     Raises ``KeyError`` when a referenced entry is not in ``anime``.
     """
+    if entry['reason'] == 'not_anime':
+        return None
     images = entry.get('rows') or 0
     row = dict(
         fancaps_movie_id=movie_id, fancaps_title=entry['title'], fancaps_url=entry['url'],
@@ -108,7 +113,8 @@ def movie_row(movie_id: int, entry: dict, anime: Dict[int, dict]) -> dict:
         input_hash=input_hash(entry), pipeline_version=PIPELINE_VERSION, index_checked_at=entry['checked_at'])
     verdict = entry['verdict']
     if verdict == 'skip':
-        row['note'] = f'the index found no MyAnimeList entry ({entry["reason"]})'
+        row['note'] = ('reviewed by hand: MyAnimeList has no entry for this film' if entry['method'] == 'reviewed'
+                       else f'the index found no MyAnimeList entry ({entry["reason"]})')
         return row
     if verdict == 'pending':
         row.update(status='unresolved', candidate_mal_ids=[i for i in entry['candidate_mal_ids'] if i in anime],
@@ -118,6 +124,9 @@ def movie_row(movie_id: int, entry: dict, anime: Dict[int, dict]) -> dict:
     rows = [anime[i] for i in ids]
     ratio = length_ratio(images, rows)
     row.update(duration_ratio=ratio, length=length_label(ratio))
+    if entry['method'] == 'reviewed':  # the review weighed title, year and length already, with the frames
+        row.update(status='exact', mal_ids=list(ids), evidence='reviewed', note=entry.get('review_note'))
+        return row
     problems = problems_of(entry['title'], rows)
     if problems:
         row.update(status='unresolved', candidate_mal_ids=list(ids), note=f'check failed: {problems[0]}'[:200])

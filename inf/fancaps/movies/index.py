@@ -42,7 +42,8 @@ from inf.fancaps.mal.sources import Sources
 from inf.utils.duration import duration_type
 from inf.utils.safe import configure_hf_http_backend, safe_hf_hub_download
 from .judge import decide, duration_ratio, movie_year
-from .ledger import PIPELINE_VERSION, input_hash, now, probe_due, recheck_reason, summarize
+from .ledger import PIPELINE_VERSION, age_days, input_hash, now, probe_due, recheck_reason, summarize
+from .review import applied, ledger_fields, load_reviews, review_for
 from .site import Movie, MovieClient, movie_fetcher
 from .stage import FORMAT_VERSION, audit_tree, build_tree
 from .table import empty_table, movie_rows, read_table, replace_movies
@@ -76,10 +77,17 @@ def ratio_for(sources: Sources, ids: List[int], images: int) -> Optional[float]:
     return None if 'error' in entry else duration_ratio(images, entry)
 
 
+REVIEW_DUE = 'reviewed by hand'
+REVIEW_RECHECK = 'reviewed not on MAL, asked again'
+
+
 def process_movie(client: MovieClient, sources: Sources, llm: Optional[LlmClient], movie: Movie,
                   prev: Optional[dict], reason: Optional[str], now_stamp: str,
-                  decider: Callable = decide) -> Outcome:
+                  decider: Callable = decide, review: Optional[dict] = None) -> Outcome:
     """Decide the movie when ``reason`` says it is due, read its gallery when it is taken in and needs it.
+
+    A movie reviewed by hand (``review``, see :mod:`.review`) takes the reviewed verdict instead of asking the
+    judges; a reviewed "not on MAL" is asked again after a long interval, and only an agreeing match replaces it.
 
     Raises :class:`SiteError` or ``RuntimeError`` when something outside could not be read; the caller then
     leaves the ledger as it was, so the next run tries the movie again.
@@ -93,6 +101,25 @@ def process_movie(client: MovieClient, sources: Sources, llm: Optional[LlmClient
         counted['count'] = client.count(movie.url)
         return counted['count'].images
 
+    if reason == REVIEW_DUE and review is not None:
+        entry.update(ledger_fields(review), input_hash=h, pipeline_version=PIPELINE_VERSION, checked_at=now_stamp,
+                     ratio=None)
+        entry.pop('note', None)
+        entry.pop('overrides_review', None)
+        if entry['verdict'] != 'include':
+            entry.setdefault('rows', 0)
+            return Outcome(movie, entry, None, bool(prev and prev.get('rows')))
+        reason = None  # taken in: go on to read the gallery below (unless it is already in the table)
+    elif reason == REVIEW_RECHECK and review is not None:
+        result = decider(sources, llm, movie.title, count_images, None)
+        if result['verdict'] != 'include':
+            entry.update(checked_at=now_stamp)  # the review stands; asked again after the next interval
+            return Outcome(movie, entry, None, False)
+        # MyAnimeList added the film since the review: the agreeing judges win, and the review is not applied again
+        entry.update(verdict='include', reason=result['reason'], method=result['method'], mal_ids=result['mal_ids'],
+                     candidate_mal_ids=result['candidate_mal_ids'], checked_at=now_stamp, ratio=result['ratio'],
+                     tools=result['tools'], overrides_review=review['reviewed_at'])
+        reason = None
     if reason is not None:
         # a skip of a recent movie that comes due again stands while the evidence is the same; every other
         # reason (a pending or an old verdict, a rename, a new pipeline) is decided from scratch
@@ -130,13 +157,29 @@ def process_movie(client: MovieClient, sources: Sources, llm: Optional[LlmClient
 
 
 def plan_work(listing: Dict[int, Movie], ledger: Dict[str, dict], this_year: int, recheck_days: float,
-              full_recheck_days: float, probe_days: float, only: Optional[List[int]] = None):
+              full_recheck_days: float, probe_days: float, only: Optional[List[int]] = None,
+              reviews: Optional[Dict[int, dict]] = None):
     """``[(movie, reason or None)]`` newest first; ``reason`` None means only the gallery is looked at."""
     todo = []
     for movie in sorted(listing.values(), key=lambda m: m.id, reverse=True):
         if only and movie.id not in only:
             continue
         prev = ledger.get(str(movie.id))
+        review = review_for(reviews or {}, movie.id, movie.title)
+        if review is not None:
+            # a reviewed verdict is not decided again by the judges, except a "not on MAL" after a long interval
+            if prev and prev.get('overrides_review') == review['reviewed_at']:
+                pass  # MyAnimeList added the film after the review; it is handled like any judged movie
+            elif not applied(prev, review):
+                todo.append((movie, REVIEW_DUE))
+                continue
+            else:
+                age = age_days(prev.get('checked_at'))
+                if review['verdict'] == 'not_on_mal' and (age is None or age >= full_recheck_days):
+                    todo.append((movie, REVIEW_RECHECK))
+                elif probe_due(prev, probe_days):
+                    todo.append((movie, None))
+                continue
         reason = 'requested' if only else recheck_reason(
             prev, input_hash(movie.title), movie_year(movie.title), this_year, recheck_days, full_recheck_days)
         if reason:
@@ -183,7 +226,8 @@ def sync(repository: str, max_time_limit: Optional[float] = 5 * 3600, deploy_spa
          recheck_days: float = 6.5, full_recheck_days: float = 90.0, probe_days: float = 7.0,
          max_movies: Optional[int] = None, only: Optional[List[int]] = None, proxy: Optional[str] = None,
          dry_run: bool = False, output_dir: Optional[str] = None, client: Optional[MovieClient] = None,
-         sources: Optional[Sources] = None, llm: Optional[LlmClient] = None, decider: Callable = decide):
+         sources: Optional[Sources] = None, llm: Optional[LlmClient] = None, decider: Callable = decide,
+         reviews: Optional[Dict[int, dict]] = None):
     """
     One run: list the movies, decide the due ones, read what was taken in, commit.
 
@@ -233,7 +277,8 @@ def sync(repository: str, max_time_limit: Optional[float] = 5 * 3600, deploy_spa
                 entry['gone'] = True
             else:
                 entry.pop('gone', None)
-        todo = plan_work(listing, ledger, this_year, recheck_days, full_recheck_days, probe_days, only)
+        reviews = load_reviews() if reviews is None else reviews
+        todo = plan_work(listing, ledger, this_year, recheck_days, full_recheck_days, probe_days, only, reviews)
         decide_n = sum(1 for _, r in todo if r)
         logging.info(f'{plural_word(decide_n, "movie")} to decide, {len(todo) - decide_n} galleries to look at.')
 
@@ -302,7 +347,8 @@ def sync(repository: str, max_time_limit: Optional[float] = 5 * 3600, deploy_spa
                             break
                         movie, reason = item
                         future = pool.submit(process_movie, client, sources, llm, movie,
-                                             ledger.get(str(movie.id)), reason, now(), decider)
+                                             ledger.get(str(movie.id)), reason, now(), decider,
+                                             review_for(reviews, movie.id, movie.title))
                         inflight[future] = item
                         scheduled += 1
                     if not inflight:

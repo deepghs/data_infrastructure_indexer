@@ -15,7 +15,7 @@ from .ledger import PIPELINE_VERSION, VERDICTS, length_class, summarize
 from .readme import compute_stats, render_figures, render_readme
 from .table import check_table, read_table, row_counts, write_table
 
-FORMAT_VERSION = 3
+FORMAT_VERSION = 4
 FILES = ('movies.parquet', 'movies.json', 'README.md', 'meta.json')
 FIGURE_NAMES = tuple(f'figures/{name}' for name in (
     'images_per_movie.png', 'movies_per_year.png', 'top_movies.png', 'growth.png'))

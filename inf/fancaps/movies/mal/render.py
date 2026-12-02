@@ -18,7 +18,7 @@ from inf.fancaps.movies.judge import movie_year
 from .tables import EVIDENCE, STATUS_ORDER, Tables, summarize
 
 #: Bumped when the pages change shape, so a run rewrites every page of an older render.
-RENDER_VERSION = 1
+RENDER_VERSION = 2
 LATEST_MOVIES = 30
 TOP_STUDIOS = 30
 MOVIES_PER_PAGE = 100
@@ -29,7 +29,7 @@ _DETAIL_COVER_WIDTH = 96
 STATUS_LABEL = {'exact': '✅ exact', 'unresolved': '❓ unresolved', 'not_on_mal': '🚫 not on MAL'}
 STATUS_MEANING = {
     'exact': 'the movie maps to the listed MyAnimeList entries; the index took it in with its rule or two '
-             'independent judges and the checks against the full entries passed',
+             'independent judges and the checks against the full entries passed, or it was reviewed by hand',
     'unresolved': 'the index could not settle it, or a check failed; the candidate entries are listed as hints',
     'not_on_mal': 'the index found no MyAnimeList entry (usually MAL is just late; the movie is decided again)',
 }
@@ -37,6 +37,7 @@ EVIDENCE_MEANING = {
     'title': 'an entry carries the title nearly verbatim and its year fits the year in the title',
     'duration': 'the screenshot count matches the MyAnimeList running time',
     'consensus': 'two judges agree and the checks pass, nothing objective beyond that',
+    'reviewed': 'reviewed by hand: frames of the gallery, the MyAnimeList site and the running times were compared',
 }
 
 
@@ -209,7 +210,9 @@ def render_root(tables: Tables, index: Index, meta: dict) -> str:
         f'repository; {s["images"]:,} Fancaps screenshots belong to the movies that have an entry. The source is the '
         f'dataset `{meta["source_repo"]}` at revision `{meta["source_revision"][:8]}`, which lists '
         f'{meta["source_movies"]:,} movies; this snapshot covers {s["movies"]:,} of them '
-        f'({_pct(s["movies"], meta["source_movies"])}). Generated {meta["generated_at"]}.', '',
+        f'({_pct(s["movies"], meta["source_movies"])})'
+        + (f', {meta["discarded"]:,} more were reviewed as live action and are left out' if meta.get('discarded')
+           else '') + f'. Generated {meta["generated_at"]}.', '',
         '## Latest movies', '',
         f'The {min(LATEST_MOVIES, n_listed)} newest movies with a MyAnimeList entry, by Fancaps id. All of them '
         f'are under [all movies]({index.page("movies/README.md")}); the ones still waiting for a proof are under '
@@ -258,7 +261,10 @@ def render_root(tables: Tables, index: Index, meta: dict) -> str:
               'year, and for the rest two independently prompted language models that search and answer, which '
               'must agree. This repository then reads the full entries and checks the answer with code: the '
               'title must be close to a title of an entry, the year in the title must fit the year the entry aired. '
-              'A movie is `exact` only where the index took it in and the checks pass.', '',
+              'A movie is `exact` only where the index took it in and the checks pass. What the judges cannot '
+              'settle is reviewed by hand (frames of the gallery, the MyAnimeList site, the running times), so '
+              'nothing is left open: a reviewed film either maps to its entries or is not on MyAnimeList, and a '
+              'reviewed live action film is left out.', '',
               '`evidence` says what backs an exact movie beyond that agreement:', '',
               '| evidence | exact movies | meaning |', '|:--|--:|:--|']
     lines += [f'| `{name}` | {s["evidence"].get(name, 0):,} | {EVIDENCE_MEANING[name]} |' for name in EVIDENCE]

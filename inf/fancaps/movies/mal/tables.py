@@ -39,7 +39,7 @@ MOVIE_SCHEMA = pa.schema([
 SCHEMAS = {'movies': MOVIE_SCHEMA, 'mal_anime': MAL_ANIME_SCHEMA, 'mal_episodes': MAL_EPISODE_SCHEMA}
 FILES = {name: f'{name}.parquet' for name in SCHEMAS}
 STATUS_ORDER = ('exact', 'unresolved', 'not_on_mal')
-EVIDENCE = ('title', 'duration', 'consensus')
+EVIDENCE = ('title', 'duration', 'consensus', 'reviewed')
 LENGTHS = ('ok', 'short', 'long')
 
 
@@ -98,6 +98,10 @@ class Store:
         changed = self.movies.get(row['fancaps_movie_id']) != row
         self.movies[row['fancaps_movie_id']] = row
         return changed
+
+    def drop_movie(self, movie_id: int) -> bool:
+        """Leave a movie out (reviewed as not anime); returns whether it was there."""
+        return self.movies.pop(movie_id, None) is not None
 
     def put_anime(self, anime: dict, episodes: List[dict]):
         """Add or refresh an entry; a cover already in the repository is kept while its source image is the same."""

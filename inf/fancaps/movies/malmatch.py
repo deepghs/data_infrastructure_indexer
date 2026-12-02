@@ -159,6 +159,7 @@ def sync(repository: str, source_repository: str, source_revision: Optional[str]
         state = {'dirty': stale, 'last_deploy': time.time(), 'snapshot': None, 'batch': 0}
 
         wanted = [i for i in sorted(ledger, reverse=True) if not only or i in only]
+        discarded = sum(1 for e in ledger.values() if e['reason'] == 'not_anime')
         referencing: Dict[int, List[int]] = {}
         for movie_id in wanted:
             for mal_id in needed_ids(ledger[movie_id]):
@@ -169,7 +170,9 @@ def sync(repository: str, source_repository: str, source_revision: Optional[str]
             entry = ledger[movie_id]
             if entry['verdict'] == 'include' and any(i not in store.anime for i in entry['mal_ids']):
                 return False
-            if store.put_movie(movie_row(movie_id, entry, store.anime)):
+            row = movie_row(movie_id, entry, store.anime)
+            changed = store.drop_movie(movie_id) if row is None else store.put_movie(row)
+            if changed:
                 state['dirty'] = True
                 state['batch'] += 1
             return True
@@ -200,7 +203,7 @@ def sync(repository: str, source_repository: str, source_revision: Optional[str]
             for movie_id in wanted:  # rows are a pure function of the ledger and the entries; refresh them all
                 settle(movie_id)
             render_meta = dict(generated_at=_now(), source_repo=source_repository, source_revision=revision,
-                               source_movies=len(ledger), **identity)
+                               source_movies=len(ledger), discarded=discarded, **identity)
             cover_files = covers.local_files()
             snapshot = build_snapshot(store, tree, render_meta, cover_files, covers.remote_paths)
             problems = audit_tree(tree, covers.remote_paths | set(cover_files))
