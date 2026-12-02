@@ -132,6 +132,14 @@ class TestStageAndRender:
         for text in rendered.values():
             assert '](movies/' not in text and '](years/' not in text
 
+    def test_a_foreign_or_hostile_fancaps_url_is_caught(self):
+        ledger = self.ledger()
+        ledger[10]['url'] = 'https://evil.example/x)[click](javascript:alert(1)'
+        tables = build_store(ledger).tables()
+        assert any('fancaps.net' in p for p in G.check_tables(tables))
+        page = R.render_movie(tables.movies[0], R.Index(tables, self.META))
+        assert '](https://evil.example/x)[click]' not in page  # the target is sanitised, not pasted into markdown
+
     def test_missing_entry_in_the_tables_is_caught(self, tmp_path):
         store = build_store(self.ledger())
         tables = store.tables()

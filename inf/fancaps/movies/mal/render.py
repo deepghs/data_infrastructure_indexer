@@ -276,7 +276,7 @@ def _studio_links(entry: dict, index: Index) -> str:
 def render_movie(m: dict, index: Index) -> str:
     lines = [f'# {esc(m["fancaps_title"])}', '',
              f'[⬅ all movies]({index.page("movies/README.md")}) · [dataset card]({index.page("README.md")}) · '
-             f'[Fancaps]({m["fancaps_url"]})', '',
+             f'{link("Fancaps", m["fancaps_url"])}', '',
              f'**{STATUS_LABEL[m["status"]]}** · {m["fancaps_image_count"]:,} screenshots on Fancaps · '
              + (f'evidence `{m["evidence"]}` · ' if m['evidence'] else '')
              + (f'length {m["length"]} ({m["duration_ratio"]:.2f}× the MyAnimeList running time) · '

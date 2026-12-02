@@ -18,6 +18,7 @@ import pyarrow as pa  # noqa: E402
 from hfutils.utils import number_to_tag  # noqa: E402
 from matplotlib.ticker import FuncFormatter  # noqa: E402
 
+from inf.fancaps.mal.render import esc, link  # noqa: E402
 from inf.fancaps.readme import INK_2, SERIES, SURFACE, _figure, _hist, _short, _style  # noqa: E402
 from .judge import movie_year  # noqa: E402
 from .ledger import length_class, summarize  # noqa: E402
@@ -195,7 +196,7 @@ def render_readme(ledger: Dict[str, dict], table: pa.Table) -> str:
                   '| id | movie | MyAnimeList | images | length |', '|--:|:--|:--|--:|:--|']
         for movie_id, e in sorted(taken, reverse=True)[:LATEST_COUNT]:
             mal = ', '.join(f'[{m}](https://myanimelist.net/anime/{m})' for m in e['mal_ids'])
-            lines.append(f'| {movie_id} | [{e["title"]}]({e["url"]}) | {mal} | {e["rows"]:,} | '
+            lines.append(f'| {movie_id} | {link(e["title"], e["url"])} | {mal} | {e["rows"]:,} | '
                          f'{length_class(e.get("ratio")) or "-"} |')
         lines += ['']
     lines += [
@@ -222,6 +223,6 @@ def render_readme(ledger: Dict[str, dict], table: pa.Table) -> str:
                   'One screenshot from each of the movies that hold the newest screenshots.', '',
                   '| id | movie_name | movie_id | url |', '|--:|:--|--:|:--|']
         for r in samples_of(table):
-            lines.append(f'| {r["id"]} | {r["movie_name"]} | {r["movie_id"]} | {r["url"]} |')
+            lines.append(f'| {r["id"]} | {esc(r["movie_name"])} | {r["movie_id"]} | {esc(r["url"])} |')
         lines += ['']
     return '\n'.join(lines)

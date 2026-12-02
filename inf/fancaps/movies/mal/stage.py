@@ -21,6 +21,8 @@ from .render import RENDER_VERSION, render_site
 from .tables import EVIDENCE, PIPELINE_VERSION, STATUS_ORDER, Store, Tables, summarize
 
 FORMAT_VERSION = 1
+#: Every Fancaps address in a page must be on the site itself; the verdicts come from another repository.
+FANCAPS_HOSTS = ('fancaps.net', 'www.fancaps.net')
 #: Top-level paths this module owns and rewrites on every snapshot; ``covers/`` is managed separately.
 GENERATED_ROOTS = ('README.md', 'attention', 'movies', 'years', 'studios', 'movies.parquet', 'mal_anime.parquet',
                    'mal_episodes.parquet', 'meta.json')
@@ -146,8 +148,8 @@ def check_tables(tables: Tables) -> List[str]:
             used.add(mal_id)
             if mal_id not in anime:
                 problems.append(f'movie {mid}: MAL {mal_id} is not in mal_anime')
-        if not is_http_url(m['fancaps_url']):
-            problems.append(f'movie {mid}: fancaps_url is not an http(s) URL')
+        if not is_http_url(m['fancaps_url']) or not host_in(m['fancaps_url'], FANCAPS_HOSTS):
+            problems.append(f'movie {mid}: fancaps_url is not an address on fancaps.net')
     if used != set(anime):
         problems.append(f'mal_anime holds entries nobody references: {sorted(set(anime) - used)[:10]}, '
                         f'or misses referenced ones: {sorted(used - set(anime))[:10]}')
