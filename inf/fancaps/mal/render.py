@@ -144,7 +144,7 @@ class Index:
             credited = {}
             for mal_id in b['mal_ids']:
                 for s in self.anime[mal_id].get('studios') or []:
-                    credited.setdefault(s['studio_id'], s)
+                    credited.setdefault(s['mal_id'], s)
             for studio_id, s in credited.items():
                 self.studios.setdefault(studio_id, dict(id=studio_id, name=s['name'], url=s['url'], shows=[]))
                 self.studios[studio_id]['shows'].append(b)
@@ -232,7 +232,7 @@ def _active_years(shows: List[dict], anime: Dict[int, dict]) -> str:
 # --- counts ------------------------------------------------------------------------------------------
 def summarize(tables: Tables) -> dict:
     anime = {r['mal_id']: r for r in tables.mal_anime}
-    studio_ids = {s['studio_id'] for b in tables.bangumi for i in b['mal_ids']
+    studio_ids = {s['mal_id'] for b in tables.bangumi for i in b['mal_ids']
                   for s in anime[i].get('studios') or []}
     shows = Counter(b['status'] for b in tables.bangumi)
     episodes = Counter(e['status'] for e in tables.episodes)
@@ -358,8 +358,8 @@ def render_root(tables: Tables, index: Index, meta: dict) -> str:
 
 def _studio_links(entry: dict, index: Index) -> str:
     """The studios of an entry, each linking to its page here."""
-    return ', '.join(link(s['name'], index.page(studio_path(s['studio_id']))) for s in entry.get('studios') or []
-                     if s['studio_id'] in index.studios)
+    return ', '.join(link(s['name'], index.page(studio_path(s['mal_id']))) for s in entry.get('studios') or []
+                     if s['mal_id'] in index.studios)
 
 
 def render_show(b: dict, index: Index) -> str:

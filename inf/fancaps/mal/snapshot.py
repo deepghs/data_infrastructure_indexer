@@ -13,7 +13,7 @@ from .remote import same_content
 from .render import render_site, summarize
 from .tables import PIPELINE_VERSION, Store, Tables, dump_json
 
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 #: Top-level paths this module owns and rewrites on every snapshot; ``covers/`` is managed separately.
 GENERATED_ROOTS = ('README.md', 'attention', 'shows', 'years', 'studios', 'bangumi.parquet', 'episodes.parquet',
                    'mal_anime.parquet', 'mal_episodes.parquet', 'meta.json')

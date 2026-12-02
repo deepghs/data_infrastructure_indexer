@@ -15,6 +15,9 @@ from typing import Dict, Iterable, List, Optional
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from .safety import MAL_HOSTS, host_in
+from .text import parse_duration
+
 PIPELINE_VERSION = 1
 
 BANGUMI_SCHEMA = pa.schema([
@@ -50,37 +53,91 @@ EPISODE_SCHEMA = pa.schema([
     ('note', pa.string()),
 ])
 
+#: A named thing of the MyAnimeList data (studio, producer, genre, theme, ...), as Jikan writes it.
+_NAMED = pa.struct([('mal_id', pa.int64()), ('type', pa.string()), ('name', pa.string()), ('url', pa.string())])
+_LINK = pa.struct([('name', pa.string()), ('url', pa.string())])
+
+#: One MAL entry, every field of the ``/anime/{id}/full`` object in a typed column, and the object itself, as it
+#: was received, in ``raw_json``. All typed columns are derived from ``raw_json`` (the audit checks they agree).
 MAL_ANIME_SCHEMA = pa.schema([
     ('mal_id', pa.int64()),
     ('mal_url', pa.string()),
     ('title', pa.string()),
     ('title_english', pa.string()),
     ('title_japanese', pa.string()),
+    ('title_synonyms', pa.list_(pa.string())),
+    ('titles', pa.list_(pa.struct([('type', pa.string()), ('title', pa.string())]))),
     ('type', pa.string()),
+    ('source', pa.string()),
     ('episodes', pa.int32()),
     ('status', pa.string()),
+    ('airing', pa.bool_()),
     ('aired_from', pa.string()),
     ('aired_to', pa.string()),
-    ('year', pa.int32()),
-    ('season', pa.string()),
+    ('aired_string', pa.string()),
     ('duration_sec', pa.int32()),
-    ('studios', pa.list_(pa.struct([('studio_id', pa.int64()), ('name', pa.string()), ('url', pa.string())]))),
+    ('duration_text', pa.string()),
+    ('rating', pa.string()),
+    ('score', pa.float64()),
+    ('scored_by', pa.int64()),
+    ('rank', pa.int64()),
+    ('popularity', pa.int64()),
+    ('members', pa.int64()),
+    ('favorites', pa.int64()),
+    ('synopsis', pa.string()),
+    ('background', pa.string()),
+    ('season', pa.string()),
+    ('year', pa.int32()),
+    ('broadcast', pa.struct([('day', pa.string()), ('time', pa.string()), ('timezone', pa.string()),
+                             ('string', pa.string())])),
+    ('approved', pa.bool_()),
+    ('trailer', pa.struct([('youtube_id', pa.string()), ('url', pa.string()), ('embed_url', pa.string())])),
+    ('producers', pa.list_(_NAMED)),
+    ('licensors', pa.list_(_NAMED)),
+    ('studios', pa.list_(_NAMED)),
+    ('genres', pa.list_(_NAMED)),
+    ('explicit_genres', pa.list_(_NAMED)),
+    ('themes', pa.list_(_NAMED)),
+    ('demographics', pa.list_(_NAMED)),
+    ('relations', pa.list_(pa.struct([('relation', pa.string()), ('entries', pa.list_(_NAMED))]))),
+    ('theme_openings', pa.list_(pa.string())),
+    ('theme_endings', pa.list_(pa.string())),
+    ('external', pa.list_(_LINK)),
+    ('streaming', pa.list_(_LINK)),
+    ('moreinfo', pa.string()),
+    ('image_jpg_url', pa.string()),
+    ('image_jpg_small_url', pa.string()),
+    ('image_jpg_large_url', pa.string()),
+    ('image_webp_url', pa.string()),
+    ('image_webp_small_url', pa.string()),
+    ('image_webp_large_url', pa.string()),
     ('cover_path', pa.string()),
     ('cover_sha256', pa.string()),
     ('cover_source_url', pa.string()),
     ('fetched_at', pa.string()),
+    ('episodes_fetched_at', pa.string()),
+    ('raw_json', pa.string()),
 ])
 
+#: One episode of a MAL entry, every field of the ``/anime/{id}/episodes`` object, and the object itself.
 MAL_EPISODE_SCHEMA = pa.schema([
     ('mal_anime_id', pa.int64()),
     ('mal_episode_id', pa.int32()),
     ('title', pa.string()),
     ('title_japanese', pa.string()),
+    ('title_romanji', pa.string()),
     ('aired', pa.string()),
     ('duration_sec', pa.int32()),
+    ('score', pa.float64()),
     ('recap', pa.bool_()),
     ('filler', pa.bool_()),
+    ('synopsis', pa.string()),
     ('url', pa.string()),
+    ('forum_url', pa.string()),
+    ('replies', pa.int64()),
+    ('image_url', pa.string()),
+    ('fetched_at', pa.string()),
+    ('raw_json', pa.string()),
 ])
 
 SCHEMAS = {
@@ -202,22 +259,119 @@ def referenced_ids(outcome: dict) -> List[int]:
     return list(dict.fromkeys(ids))
 
 
-def mal_records(entry: dict, fetched_at: str) -> tuple:
-    """``(mal_anime row, [mal_episodes rows])`` of a fetched entry; the cover fields are filled in later."""
-    anime = dict(
-        mal_id=entry['mal_id'], mal_url=entry.get('url') or f'https://myanimelist.net/anime/{entry["mal_id"]}',
-        title=entry.get('title'), title_english=entry.get('english'), title_japanese=entry.get('japanese'),
-        type=entry.get('type'), episodes=entry.get('episodes'), status=entry.get('status'),
-        aired_from=entry.get('aired_from') or None, aired_to=entry.get('aired_to') or None, year=entry.get('year'),
-        season=entry.get('season'), duration_sec=entry.get('duration_sec'),
-        studios=[dict(studio_id=s['id'], name=s['name'], url=s['url']) for s in entry.get('studios') or []],
-        cover_path=None, cover_sha256=None,
-        cover_source_url=entry.get('cover_url'), fetched_at=fetched_at)
-    episodes = [dict(mal_anime_id=entry['mal_id'], mal_episode_id=e['n'], title=e.get('title'),
-                     title_japanese=e.get('title_japanese'), aired=e.get('aired') or None,
-                     duration_sec=e.get('duration'), recap=bool(e.get('recap')), filler=bool(e.get('filler')),
-                     url=e.get('url')) for e in entry.get('ep_list') or [] if e.get('n') is not None]
-    return anime, episodes
+def dump_raw(value) -> str:
+    """The payload as published: compact, keys sorted, so the same payload is always the same text."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+
+
+def _int(value) -> Optional[int]:
+    try:
+        return None if value is None or isinstance(value, bool) else int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _float(value) -> Optional[float]:
+    try:
+        return None if value is None or isinstance(value, bool) else float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _text(value) -> Optional[str]:
+    return None if value is None else str(value)
+
+
+def _named(items, producer_url: Optional[str] = None) -> List[dict]:
+    """A list of Jikan's named things. A URL is kept only when it points to MyAnimeList; ``producer_url`` (a
+    template with ``{id}``) is the page to fall back to, as for the studios the pages link to."""
+    out = []
+    for item in items or []:
+        if not isinstance(item, dict) or _int(item.get('mal_id')) is None:
+            continue
+        url = item.get('url') if host_in(item.get('url'), MAL_HOSTS) else None
+        if url is None and producer_url:
+            url = producer_url.format(id=_int(item['mal_id']))
+        out.append(dict(mal_id=_int(item['mal_id']), type=_text(item.get('type')),
+                        name=_text(item.get('name')), url=url))
+    return out
+
+
+def _links(items) -> List[dict]:
+    return [dict(name=_text(i.get('name')), url=_text(i.get('url'))) for i in items or [] if isinstance(i, dict)]
+
+
+def anime_row(entry: dict) -> dict:
+    """The row of a fetched entry: every typed column derived from the payload it carries. The cover fields are
+    filled in later."""
+    x = entry['raw']
+    aired, broadcast, trailer = x.get('aired') or {}, x.get('broadcast') or {}, x.get('trailer') or {}
+    images = x.get('images') or {}
+    jpg, webp = images.get('jpg') or {}, images.get('webp') or {}
+    theme = x.get('theme') or {}
+    mal_id = _int(x['mal_id'])
+    return dict(
+        mal_id=mal_id, mal_url=entry.get('url') or f'https://myanimelist.net/anime/{mal_id}',
+        title=_text(x.get('title')), title_english=_text(x.get('title_english')),
+        title_japanese=_text(x.get('title_japanese')),
+        title_synonyms=[str(t) for t in x.get('title_synonyms') or []],
+        titles=[dict(type=_text(t.get('type')), title=_text(t.get('title'))) for t in x.get('titles') or []
+                if isinstance(t, dict)],
+        type=_text(x.get('type')), source=_text(x.get('source')), episodes=_int(x.get('episodes')),
+        status=_text(x.get('status')), airing=x.get('airing') if isinstance(x.get('airing'), bool) else None,
+        aired_from=(aired.get('from') or '')[:10] or None, aired_to=(aired.get('to') or '')[:10] or None,
+        aired_string=_text(aired.get('string')), duration_sec=parse_duration(x.get('duration')),
+        duration_text=_text(x.get('duration')), rating=_text(x.get('rating')), score=_float(x.get('score')),
+        scored_by=_int(x.get('scored_by')), rank=_int(x.get('rank')), popularity=_int(x.get('popularity')),
+        members=_int(x.get('members')), favorites=_int(x.get('favorites')), synopsis=_text(x.get('synopsis')),
+        background=_text(x.get('background')), season=_text(x.get('season')), year=_int(x.get('year')),
+        broadcast=dict(day=_text(broadcast.get('day')), time=_text(broadcast.get('time')),
+                       timezone=_text(broadcast.get('timezone')), string=_text(broadcast.get('string'))),
+        approved=x.get('approved') if isinstance(x.get('approved'), bool) else None,
+        trailer=dict(youtube_id=_text(trailer.get('youtube_id')), url=_text(trailer.get('url')),
+                     embed_url=_text(trailer.get('embed_url'))),
+        producers=_named(x.get('producers')), licensors=_named(x.get('licensors')),
+        studios=_named(x.get('studios'), 'https://myanimelist.net/anime/producer/{id}'),
+        genres=_named(x.get('genres')), explicit_genres=_named(x.get('explicit_genres')),
+        themes=_named(x.get('themes')), demographics=_named(x.get('demographics')),
+        relations=[dict(relation=_text(g.get('relation')), entries=_named(g.get('entry')))
+                   for g in x.get('relations') or [] if isinstance(g, dict)],
+        theme_openings=[str(t) for t in theme.get('openings') or []],
+        theme_endings=[str(t) for t in theme.get('endings') or []],
+        external=_links(x.get('external')), streaming=_links(x.get('streaming')), moreinfo=_text(x.get('moreinfo')),
+        image_jpg_url=_text(jpg.get('image_url')), image_jpg_small_url=_text(jpg.get('small_image_url')),
+        image_jpg_large_url=_text(jpg.get('large_image_url')), image_webp_url=_text(webp.get('image_url')),
+        image_webp_small_url=_text(webp.get('small_image_url')),
+        image_webp_large_url=_text(webp.get('large_image_url')),
+        cover_path=None, cover_sha256=None, cover_source_url=_text(jpg.get('image_url')),
+        fetched_at=entry['fetched_at'], episodes_fetched_at=entry.get('episodes_fetched_at'), raw_json=dump_raw(x))
+
+
+def episode_rows_of(entry: dict) -> List[dict]:
+    """The rows of the episodes of a fetched entry, each with the payload it came from and its sampling time."""
+    rows, seen = [], set()
+    for e in entry.get('ep_raw') or []:
+        number = _int(e.get('mal_id'))
+        if number is None or number in seen:
+            continue
+        seen.add(number)
+        images = e.get('images') if isinstance(e.get('images'), dict) else {}
+        image = (images.get('jpg') or {}).get('image_url')
+        rows.append(dict(
+            mal_anime_id=_int(entry['mal_id']), mal_episode_id=number, title=_text(e.get('title')),
+            title_japanese=_text(e.get('title_japanese')), title_romanji=_text(e.get('title_romanji')),
+            aired=_text(e.get('aired')), duration_sec=_int(e.get('duration')), score=_float(e.get('score')),
+            recap=bool(e.get('recap')), filler=bool(e.get('filler')), synopsis=_text(e.get('synopsis')),
+            url=e.get('url') if host_in(e.get('url'), MAL_HOSTS) else None,
+            forum_url=e.get('forum_url') if host_in(e.get('forum_url'), MAL_HOSTS) else None,
+            replies=_int(e.get('replies')), image_url=_text(image), fetched_at=entry['episodes_fetched_at'],
+            raw_json=dump_raw(e)))
+    return rows
+
+
+def mal_records(entry: dict) -> tuple:
+    """``(mal_anime row, [mal_episodes rows])`` of an entry fetched from the mirror."""
+    return anime_row(entry), episode_rows_of(entry)
 
 
 class Store:
@@ -258,13 +412,6 @@ class Store:
                              cover_sha256=anime.get('cover_sha256') or old['cover_sha256'])
         self.anime[anime['mal_id']] = anime
         self.anime_episodes[anime['mal_id']] = episodes
-
-    def put_anime_row(self, anime: dict):
-        """Refresh the metadata row of an entry the store already holds, keeping its episodes and its cover."""
-        old = self.anime[anime['mal_id']]
-        keep = {k: old[k] for k in ('cover_path', 'cover_sha256')} \
-            if old.get('cover_source_url') == anime.get('cover_source_url') else {}
-        self.anime[anime['mal_id']] = dict(anime, **keep)
 
     def set_cover(self, mal_id: int, path: Optional[str], sha256: Optional[str]):
         if mal_id in self.anime:

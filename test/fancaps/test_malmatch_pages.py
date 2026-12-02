@@ -6,14 +6,24 @@ import pytest
 from inf.fancaps.mal.audit import audit_tree, check_tables
 from inf.fancaps.mal.render import RENDER_VERSION, Index, render_site, show_path
 from inf.fancaps.mal.snapshot import build_snapshot
-from inf.fancaps.mal.tables import Store, cover_path
+from inf.fancaps.mal.tables import MAL_ANIME_SCHEMA, MAL_EPISODE_SCHEMA, Store, cover_path
 
 
 def _anime(mal_id, title, **extra):
-    row = dict(mal_id=mal_id, mal_url=f'https://myanimelist.net/anime/{mal_id}/X', title=title, title_english=title,
-               title_japanese=None, type='TV', episodes=2, status='Finished Airing', aired_from='2024-01-01',
-               aired_to='2024-03-01', year=2024, season='winter', duration_sec=1440, studios=[], cover_path=None,
-               cover_sha256=None, cover_source_url=None, fetched_at='2026-12-01T00:00:00Z')
+    """A mal_anime row: every column, the ones a test does not care about empty."""
+    row = {f.name: None for f in MAL_ANIME_SCHEMA}
+    row.update(mal_id=mal_id, mal_url=f'https://myanimelist.net/anime/{mal_id}/X', title=title, title_english=title,
+               type='TV', episodes=2, status='Finished Airing', aired_from='2024-01-01', aired_to='2024-03-01',
+               year=2024, season='winter', duration_sec=1440, studios=[], fetched_at='2026-12-01T00:00:00Z')
+    row.update(extra)
+    return row
+
+
+def _episode(anime_id, number, title, **extra):
+    row = {f.name: None for f in MAL_EPISODE_SCHEMA}
+    row.update(mal_anime_id=anime_id, mal_episode_id=number, title=title, aired='2024-01-01T00:00:00+00:00',
+               duration_sec=1440, recap=False, filler=False,
+               url=f'https://myanimelist.net/anime/{anime_id}/X/episode/{number}')
     row.update(extra)
     return row
 
@@ -52,9 +62,7 @@ def store():
     s.put_show(*_show(11, 'Second', ['exact', 'unresolved'], [2]))
     s.put_show(*_show(12, 'Third', ['unresolved', 'unresolved'], [], candidates=[3], note='hint'))
     s.put_anime(_anime(1, 'First', cover_path=cover_path(1), cover_sha256=None), [])
-    s.put_anime(_anime(2, 'Second', cover_path=None), [dict(
-        mal_anime_id=2, mal_episode_id=1, title='Pilot', title_japanese=None, aired='2024-01-01', duration_sec=1440,
-        recap=False, filler=False, url='https://myanimelist.net/anime/2/X/episode/1')])
+    s.put_anime(_anime(2, 'Second', cover_path=None), [_episode(2, 1, 'Pilot')])
     s.put_anime(_anime(3, 'Third'), [])
     return s
 
@@ -402,7 +410,7 @@ class TestYearbook:
 
 
 def _studio(studio_id, name):
-    return dict(studio_id=studio_id, name=name, url=f'https://myanimelist.net/anime/producer/{studio_id}/S')
+    return dict(mal_id=studio_id, type='anime', name=name, url=f'https://myanimelist.net/anime/producer/{studio_id}/S')
 
 
 @pytest.mark.unittest
@@ -492,30 +500,31 @@ class TestMigration:
         with pytest.raises(ValueError, match='from_the_future'):
             Tables.read(str(tmp_path))
 
-    def test_refreshing_an_entry_row_keeps_its_episodes_and_its_cover(self):
+    def test_refreshing_an_entry_keeps_its_cover_when_the_image_is_the_same(self):
         store = Store()
-        episodes = [dict(mal_anime_id=1, mal_episode_id=1, title='Pilot')]
         store.put_anime(_anime(1, 'Old title', cover_path='covers/000/1.jpg', cover_sha256='abc',
-                               cover_source_url='https://cdn.myanimelist.net/a.jpg', studios=None), episodes)
-        store.put_anime_row(_anime(1, 'New title', cover_source_url='https://cdn.myanimelist.net/a.jpg',
-                                   studios=[_studio(2, 'Kyoto Animation')]))
+                               cover_source_url='https://cdn.myanimelist.net/a.jpg'), [_episode(1, 1, 'Pilot')])
+        store.put_anime(_anime(1, 'New title', cover_source_url='https://cdn.myanimelist.net/a.jpg',
+                               studios=[_studio(2, 'Kyoto Animation')]),
+                        [_episode(1, 1, 'Pilot'), _episode(1, 2, 'Two')])
         row = store.anime[1]
         assert row['title'] == 'New title' and row['studios'][0]['name'] == 'Kyoto Animation'
         assert row['cover_path'] == 'covers/000/1.jpg' and row['cover_sha256'] == 'abc'
-        assert store.anime_episodes[1] == episodes
+        assert len(store.anime_episodes[1]) == 2
 
     def test_a_new_cover_source_drops_the_old_cover(self):
         store = Store()
         store.put_anime(_anime(1, 'A', cover_path='covers/000/1.jpg', cover_sha256='abc',
                                cover_source_url='https://cdn.myanimelist.net/a.jpg'), [])
-        store.put_anime_row(_anime(1, 'A', cover_source_url='https://cdn.myanimelist.net/b.jpg'))
+        store.put_anime(_anime(1, 'A', cover_source_url='https://cdn.myanimelist.net/b.jpg'), [])
         assert store.anime[1]['cover_path'] is None
 
     def test_the_audit_rejects_a_malformed_studio(self, store):
         from inf.fancaps.mal.audit import check_tables
         tables = store.tables()
-        tables.mal_anime[0]['studios'] = [dict(studio_id=5, name='', url='https://myanimelist.net/anime/producer/5/S'),
-                                          dict(studio_id=6, name='Bad', url='https://evil.example/6')]
+        tables.mal_anime[0]['studios'] = [
+            dict(mal_id=5, type='anime', name='', url='https://myanimelist.net/anime/producer/5/S'),
+            dict(mal_id=6, type='anime', name='Bad', url='https://evil.example/6')]
         problems = check_tables(tables)
         assert sum('malformed studio' in p for p in problems) == 2
 

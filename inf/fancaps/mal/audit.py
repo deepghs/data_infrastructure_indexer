@@ -115,6 +115,7 @@ def check_tables(tables: Tables) -> List[str]:
     mal_ep_keys = [(r['mal_anime_id'], r['mal_episode_id']) for r in tables.mal_episodes]
     if len(set(mal_ep_keys)) != len(mal_ep_keys):
         problems.append('mal_episodes.parquet has duplicate (mal_anime_id, mal_episode_id)')
+    problems += check_payloads(tables)
     stray = {k for k, _ in mal_ep_keys} - set(anime)
     if stray:
         problems.append(f'mal_episodes of entries not in mal_anime: {sorted(stray)[:10]}')
@@ -129,8 +130,8 @@ def check_tables(tables: Tables) -> List[str]:
         if not host_in(r['mal_url'], MAL_HOSTS):
             problems.append(f'MAL {r["mal_id"]}: mal_url is not on MyAnimeList')
     for r in tables.mal_anime:
-        for s in r['studios'] or []:  # None is an entry written before studios were recorded, [] one without any
-            if not s['studio_id'] or not s['studio_id'] > 0 or not (s['name'] or '').strip() \
+        for s in r['studios'] or []:  # None is an entry written before the payload was kept, [] one without any
+            if not s['mal_id'] or not s['mal_id'] > 0 or not (s['name'] or '').strip() \
                     or not host_in(s['url'], MAL_HOSTS):
                 problems.append(f'MAL {r["mal_id"]}: malformed studio {s}')
     for r in tables.mal_episodes:
@@ -139,6 +140,51 @@ def check_tables(tables: Tables) -> List[str]:
     for r in tables.mal_anime:
         if r['cover_path'] is not None and r['cover_path'] != cover_path(r['mal_id']):
             problems.append(f'MAL {r["mal_id"]}: cover_path {r["cover_path"]} is not the canonical path')
+    return problems
+
+
+_TIME = re.compile(r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')
+
+
+def check_payloads(tables: Tables) -> List[str]:
+    """The payload kept with each entry and episode agrees with the typed columns and has a sampling time.
+
+    Every typed column is derived from ``raw_json``; an entry without one is legacy (written before the payload
+    was kept) and is refreshed on the next run, which is allowed, but a payload that disagrees with its row, or
+    a row without a sampling time next to a payload, is not.
+    """
+    problems = []
+    for r in tables.mal_anime:
+        if r['raw_json'] is None:
+            continue
+        try:
+            raw = json.loads(r['raw_json'])
+        except ValueError:
+            problems.append(f'MAL {r["mal_id"]}: raw_json is not JSON')
+            continue
+        for column, key in (('mal_id', 'mal_id'), ('title', 'title'), ('type', 'type'), ('episodes', 'episodes'),
+                            ('score', 'score'), ('rank', 'rank'), ('members', 'members'), ('status', 'status'),
+                            ('year', 'year'), ('synopsis', 'synopsis')):
+            if raw.get(key) != r[column]:
+                problems.append(f'MAL {r["mal_id"]}: {column} {r[column]!r} is not {raw.get(key)!r} of raw_json')
+        if [s['mal_id'] for s in r['studios'] or []] != [s.get('mal_id') for s in raw.get('studios') or []]:
+            problems.append(f'MAL {r["mal_id"]}: studios do not match raw_json')
+        if not _TIME.match(r['fetched_at'] or ''):
+            problems.append(f'MAL {r["mal_id"]}: fetched_at {r["fetched_at"]!r} is not a UTC time')
+        if r['episodes_fetched_at'] is not None and not _TIME.match(r['episodes_fetched_at']):
+            problems.append(f'MAL {r["mal_id"]}: episodes_fetched_at {r["episodes_fetched_at"]!r} is not a UTC time')
+    for r in tables.mal_episodes:
+        if r['raw_json'] is None:
+            continue
+        try:
+            raw = json.loads(r['raw_json'])
+        except ValueError:
+            problems.append(f'MAL {r["mal_anime_id"]} episode {r["mal_episode_id"]}: raw_json is not JSON')
+            continue
+        if raw.get('mal_id') != r['mal_episode_id'] or raw.get('title') != r['title']:
+            problems.append(f'MAL {r["mal_anime_id"]} episode {r["mal_episode_id"]}: does not match its raw_json')
+        if not _TIME.match(r['fetched_at'] or ''):
+            problems.append(f'MAL {r["mal_anime_id"]} episode {r["mal_episode_id"]}: fetched_at is not a UTC time')
     return problems
 
 

@@ -3,6 +3,7 @@
 Jikan's public API was shut down on 2026-10-01; the mirror used here answers the same ``/anime`` routes with
 the same field names. Its address can be overridden with ``MALMATCH_MAL_API``.
 """
+import datetime
 import html
 import os
 import re
@@ -21,15 +22,14 @@ _AL_FIELDS = 'id idMal format episodes seasonYear countryOfOrigin title{romaji e
 _MAX_EPISODE_PAGES = 30
 
 
+def utc_now() -> str:
+    """The sampling time written beside everything fetched from the mirror."""
+    return datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
 def _mal_url(url: Optional[str], mal_id: int) -> str:
     """The mirror's link to the entry when it really points to MyAnimeList, else the canonical one."""
     return url if host_in(url, MAL_HOSTS) else f'https://myanimelist.net/anime/{mal_id}'
-
-
-def _studio_url(studio: dict) -> str:
-    """The studio's MyAnimeList page when the mirror points to MyAnimeList, else the canonical one."""
-    url = studio.get('url')
-    return url if host_in(url, MAL_HOSTS) else f'https://myanimelist.net/anime/producer/{studio["mal_id"]}'
 
 
 def compact(x: dict) -> dict:
@@ -43,8 +43,6 @@ def compact(x: dict) -> dict:
         episodes=x.get('episodes'), status=x.get('status'),
         aired_from=(aired.get('from') or '')[:10], aired_to=(aired.get('to') or '')[:10],
         year=x.get('year'), season=x.get('season'),
-        studios=[dict(id=s['mal_id'], name=s['name'], url=_studio_url(s)) for s in x.get('studios') or []
-                 if s.get('mal_id') and s.get('name')],
         duration_sec=parse_duration(x.get('duration')), cover_url=images.get('image_url'),
     )
 
@@ -85,18 +83,6 @@ class Sources:
             self._cache.discard(key)
         return value
 
-    def entry_summary(self, mal_id: int) -> dict:
-        """The entry without its episode list (one request); ``{'error': ...}`` when unreachable. For refreshing
-        the metadata of entries a run does not match again."""
-        try:
-            COUNTERS.bump('mal_requests')
-            r = request('GET', f'{MAL_API}/anime/{int(mal_id)}/full', self._mal_limiter)
-            if r.status_code != 200:
-                return {'error': f'http {r.status_code}', 'mal_id': mal_id}
-            return compact(r.json().get('data') or {})
-        except RuntimeError as err:
-            return {'error': str(err)[:200], 'mal_id': mal_id}
-
     def _fetch_entry(self, mal_id: int) -> dict:
         try:
             COUNTERS.bump('mal_requests')
@@ -105,24 +91,33 @@ class Sources:
                 return {'error': f'http {r.status_code}', 'mal_id': mal_id}
             x = r.json().get('data') or {}
             entry = compact(x)
+            # the complete payload and when it was sampled, for the published tables; the compact keys above are
+            # what the matching reads
+            entry['raw'], entry['fetched_at'] = x, utc_now()
             entry['relations'] = [
                 dict(relation=g['relation'], entries=[dict(mal_id=e['mal_id'], name=e['name'])
                                                       for e in g['entry'] if e.get('type') == 'anime'])
                 for g in x.get('relations') or []]
             entry['relations'] = [g for g in entry['relations'] if g['entries']]
-            entry['ep_list'] = [] if entry.get('type') == 'Movie' else self._fetch_episodes(mal_id)
+            if entry.get('type') == 'Movie':  # the mirror has no episode list for a film
+                entry.update(ep_list=[], ep_raw=[], episodes_fetched_at=None)
+            else:
+                entry['ep_list'], entry['ep_raw'] = self._fetch_episodes(mal_id)
+                entry['episodes_fetched_at'] = utc_now()
             return entry
         except RuntimeError as err:
             return {'error': str(err)[:200], 'mal_id': mal_id}
 
-    def _fetch_episodes(self, mal_id: int) -> List[dict]:
-        episodes, page = [], 1
+    def _fetch_episodes(self, mal_id: int) -> tuple:
+        """``(compact episodes for the matching, the raw episode objects)``."""
+        episodes, raw, page = [], [], 1
         while page <= _MAX_EPISODE_PAGES:
             COUNTERS.bump('mal_requests')
             r = request('GET', f'{MAL_API}/anime/{mal_id}/episodes', self._mal_limiter, params={'page': page})
             if r.status_code != 200:
                 raise RuntimeError(f'episode list http {r.status_code}')
             body = r.json()
+            raw += [e for e in body.get('data') or [] if e.get('mal_id') is not None]
             episodes += [dict(n=e['mal_id'], title=e.get('title'), title_japanese=e.get('title_japanese'),
                               recap=bool(e.get('recap')), filler=bool(e.get('filler')),
                               aired=(e.get('aired') or '')[:10], duration=e.get('duration'),
@@ -131,7 +126,7 @@ class Sources:
             if not (body.get('pagination') or {}).get('has_next_page'):
                 break
             page += 1
-        return episodes
+        return episodes, raw
 
     # --- AniList -----------------------------------------------------------------------------------
     def _anilist(self, query: str, variables: dict) -> dict:

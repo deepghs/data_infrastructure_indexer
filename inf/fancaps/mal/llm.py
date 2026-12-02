@@ -11,6 +11,9 @@ from .config import LlmConfig
 from .net import COUNTERS
 from .sources import Sources
 
+#: What an entry carries for the published tables; a model gets the compact fields only.
+_PAYLOAD_KEYS = ('ep_list', 'raw', 'ep_raw', 'fetched_at', 'episodes_fetched_at')
+
 #: Gateway outages last minutes; backing off for about ten minutes in total beats failing every show.
 _ATTEMPTS = 10
 
@@ -89,7 +92,7 @@ class ToolBox:
                 result = s.mal_search(str(args.get('q', '')))
             elif name == 'mal_detail':
                 entry = s.mal_entry(int(args['mal_id']))
-                result = {k: v for k, v in entry.items() if k != 'ep_list'}
+                result = {k: v for k, v in entry.items() if k not in _PAYLOAD_KEYS}
                 if 'error' not in result:
                     al = s.anilist_by_mal(int(args['mal_id']))
                     result['anilist'] = al and dict(country=al['country'], format=al['format'],

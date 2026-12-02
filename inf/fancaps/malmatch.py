@@ -159,7 +159,7 @@ def sync(repository: str, source_repository: str, workers: int, deploy_span: flo
          max_time_limit: Optional[float], recheck_days: float, full_recheck_days: float,
          max_shows: Optional[int], only: Optional[List[int]], counts_file: Optional[str], dry_run: bool,
          output_dir: Optional[str], max_consecutive_errors: int, private: bool, refresh_pages: bool = False,
-         max_commit_failures: int = 6):
+         entry_refresh_days: float = 30.0, max_entry_refresh: int = 1000, max_commit_failures: int = 6):
     configure_hf_http_backend()
     config = load_llm_config()
     sources = Sources(config)
@@ -222,7 +222,7 @@ def sync(repository: str, source_repository: str, workers: int, deploy_span: flo
 
         def work_one(show: dict, h: str) -> dict:
             outcome = match_show(sources, client, show)
-            fetched, records = _now(), {}
+            records = {}
             # a candidate is only a hint: one that cannot be read is dropped, while an unreadable entry that an
             # exact episode points to fails the show (it is not recorded and is tried again next run)
             required = {a for e in outcome['episodes'].values() for a, _ in e['pairs'] or []} | set(outcome['mal_ids'])
@@ -232,12 +232,12 @@ def sync(repository: str, source_repository: str, workers: int, deploy_span: flo
                 entry = sources.mal_entry(mal_id)
                 if 'error' in entry:
                     raise RuntimeError(f'MAL {mal_id} could not be read')
-                anime, episodes = mal_records(entry, fetched)
+                anime, episodes = mal_records(entry)  # the entry carries the time it was sampled
                 got = covers.ensure(mal_id, entry.get('cover_url'))
                 if got:
                     anime['cover_path'], anime['cover_sha256'] = got
                 records[mal_id] = (anime, episodes)
-            return dict(show=show, outcome=outcome, records=records, hash=h, checked_at=fetched)
+            return dict(show=show, outcome=outcome, records=records, hash=h, checked_at=_now())
 
         def apply(result: dict):
             show, outcome = result['show'], result['outcome']
@@ -281,28 +281,41 @@ def sync(repository: str, source_repository: str, workers: int, deploy_span: flo
             state.update(dirty=False, last_deploy=time.time(), snapshot=snapshot)
             batch.update(shows=0, by_status={})
 
-        # entries written before the studios were recorded get them from the mirror, one request each; this also
-        # refreshes their metadata (status, episode count) without matching any show again
-        legacy = [i for i, row in store.anime.items() if row.get('studios') is None]
-        if legacy:
-            logging.info(f'Refreshing the metadata of {len(legacy):,} entries that have no studios yet.')
+        # Entries written before the payload was kept have no raw_json and are fetched again in full. Beyond those,
+        # an entry sampled longer ago than --entry-refresh-days is fetched again (scores, ranks and episode lists
+        # move), oldest first, at most --max-entry-refresh per run. No show is matched again for this.
+        referenced = set(store.referenced())
+        legacy = sorted(i for i in referenced if store.anime[i].get('raw_json') is None)
+        aged = []
+        if entry_refresh_days > 0:
+            aged = sorted((i for i in referenced if store.anime[i].get('raw_json') is not None
+                           and _age_days(store.anime[i]['fetched_at']) >= entry_refresh_days),
+                          key=lambda i: store.anime[i]['fetched_at'])[:max_entry_refresh]
+        due = legacy + aged
+        if due:
+            logging.info(f'Fetching {len(legacy):,} entries without a payload and {len(aged):,} sampled more than '
+                         f'{entry_refresh_days:g} days ago.')
             done = 0
             with ThreadPoolExecutor(workers) as refresher:
-                for mal_id, entry in zip(legacy, refresher.map(sources.entry_summary, legacy)):
+                for mal_id, entry in zip(due, refresher.map(sources.mal_entry, due)):
                     if 'error' in entry:
-                        logging.warning(f'MAL {mal_id} could not be refreshed: {entry["error"]}')
+                        logging.warning(f'MAL {mal_id} could not be fetched: {entry["error"]}')
                         continue
-                    store.put_anime_row(mal_records(entry, _now())[0])
+                    anime, episodes = mal_records(entry)
+                    got = covers.ensure(mal_id, entry.get('cover_url'))
+                    if got:
+                        anime['cover_path'], anime['cover_sha256'] = got
+                    store.put_anime(anime, episodes)
                     done += 1
                     state['dirty'] = True
                     if done % 500 == 0:
-                        logging.info(f'Refreshed {done:,} of {len(legacy):,} entries.')
-            logging.info(f'Refreshed {done:,} entries.')
+                        logging.info(f'Fetched {done:,} of {len(due):,} entries.')
+            logging.info(f'Fetched {done:,} entries.')
             if state['dirty']:
                 try:
-                    deploy('metadata refresh')
+                    deploy('entries fetched again')
                 except CommitFailed as err:
-                    logging.error(f'Commit failed, the refreshed entries stay in memory: {err}')
+                    logging.error(f'Commit failed, the fetched entries stay in memory: {err}')
 
         pending = iter(todo)
         inflight: Dict = {}
@@ -408,13 +421,17 @@ def sync(repository: str, source_repository: str, workers: int, deploy_span: flo
 @click.option('--check-revision', 'check_revision_id', type=str, default=None,
               help='Audit this commit of the repository (a hash, or main) and report what a run resuming '
               'from it would do; matches nothing.')
+@click.option('--entry-refresh-days', type=float, default=30.0, show_default=True,
+              help='Fetch a MAL entry again when it was sampled longer ago than this (0 turns it off).')
+@click.option('--max-entry-refresh', type=int, default=1000, show_default=True,
+              help='At most this many entries fetched again for their age in one run.')
 @click.option('--refresh-pages', is_flag=True, default=False,
               help='Rewrite every page from the tables even when nothing else needs doing.')
 @click.option('--dry-run', is_flag=True, default=False, help='Build and audit everything, upload nothing.')
 @click.option('--output-dir', type=str, default=None, help='Copy the files of the last commit here.')
 def cli(repository, source_repository, workers, deploy_span, max_time_limit, recheck_days, full_recheck_days,
-        max_shows, only, counts_file, max_consecutive_errors, public, check_revision_id, refresh_pages, dry_run,
-        output_dir):
+        max_shows, only, counts_file, max_consecutive_errors, public, check_revision_id, entry_refresh_days,
+        max_entry_refresh, refresh_pages, dry_run, output_dir):
     logging.try_init_root(logging.INFO)
     if check_revision_id:
         sys.exit(0 if check_revision(repository, check_revision_id, recheck_days, full_recheck_days) else 1)
@@ -423,7 +440,7 @@ def cli(repository, source_repository, workers, deploy_span, max_time_limit, rec
              max_time_limit=max_time_limit, recheck_days=recheck_days, full_recheck_days=full_recheck_days,
              max_shows=max_shows, only=list(only) or None, counts_file=counts_file, dry_run=dry_run,
              output_dir=output_dir, max_consecutive_errors=max_consecutive_errors, private=not public,
-             refresh_pages=refresh_pages)
+             refresh_pages=refresh_pages, entry_refresh_days=entry_refresh_days, max_entry_refresh=max_entry_refresh)
     except ConfigError as err:
         logging.error(str(err))
         sys.exit(2)
