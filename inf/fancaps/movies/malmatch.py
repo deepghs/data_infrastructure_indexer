@@ -311,10 +311,10 @@ def sync(repository: str, source_repository: str, source_revision: Optional[str]
         by_status = {}
         for row in store.movies.values():
             by_status[row['status']] = by_status.get(row['status'], 0) + 1
-        unsettled: Set[int] = {i for i in wanted if i not in store.movies}
+        unsettled: Set[int] = {i for i in wanted if i not in store.movies and ledger[i]['reason'] != 'not_anime'}
         logging.info(f'Done in {(time.time() - started) / 60:.1f} min: {len(store.movies):,} of {len(ledger):,} '
-                     f'movies recorded {by_status}, {len(unsettled)} waiting for an entry, {errors} entry errors, '
-                     f'counters {COUNTERS.snapshot()}.')
+                     f'movies recorded {by_status}, {discarded} discarded as live action, '
+                     f'{len(unsettled)} waiting for an entry, {errors} entry errors, counters {COUNTERS.snapshot()}.')
     if failed:
         sys.exit(1)
 

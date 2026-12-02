@@ -18,7 +18,7 @@ from inf.fancaps.movies.judge import movie_year
 from .tables import EVIDENCE, STATUS_ORDER, Tables, summarize
 
 #: Bumped when the pages change shape, so a run rewrites every page of an older render.
-RENDER_VERSION = 2
+RENDER_VERSION = 3
 LATEST_MOVIES = 30
 TOP_STUDIOS = 30
 MOVIES_PER_PAGE = 100
@@ -235,8 +235,8 @@ def render_root(tables: Tables, index: Index, meta: dict) -> str:
               f'- [All movies]({index.page("movies/README.md")}) with a MyAnimeList entry, newest first, '
               f'{MOVIES_PER_PAGE} to a page',
               f'- [Studios]({index.page("studios/README.md")}): every studio with its movies',
-              f'- [Needs attention]({index.page("attention/README.md")}): unresolved movies and galleries whose '
-              f'length does not fit', '',
+              f'- [Needs attention]({index.page("attention/README.md")}): movies not settled yet, and exact movies '
+              f'whose gallery length does not fit', '',
               '## Tables', '', '| file | one row per | key columns |', '|:--|:--|:--|',
               '| `movies.parquet` | Fancaps movie of the index | `fancaps_movie_id`, `status`, `mal_ids`, '
               '`candidate_mal_ids`, `evidence`, `length` |',
@@ -343,22 +343,25 @@ def render_pages(tables: Tables, index: Index) -> Dict[str, str]:
 
 
 def render_attention(tables: Tables, index: Index) -> str:
-    todo = [m for m in index.listed if m['status'] != 'exact' or m['length'] in ('short', 'long')]
+    open_ = [m for m in index.listed if m['status'] != 'exact']
+    odd = [m for m in index.listed if m['status'] == 'exact' and m['length'] in ('short', 'long')]
+    todo = open_ + odd
     lines = ['# Needs attention', '',
              f'[⬅ dataset card]({index.page("README.md")}) · [all movies]({index.page("movies/README.md")})', '',
-             f'{len(todo):,} movies are not exact, or are exact but their gallery on Fancaps is short or long '
-             f'against the MyAnimeList running time. They are checked again on every run; MyAnimeList may simply '
-             f'not have caught up. Newest first'
-             + (f', the newest {ATTENTION_MAX} of them' if len(todo) > ATTENTION_MAX else '') + '.', '']
+             (f'{len(open_):,} movies are not settled; they are decided again on every run.' if open_
+              else 'No movie is left unresolved.')
+             + (f' {len(odd):,} exact movies have a gallery on Fancaps that is short or long against the MyAnimeList '
+                f'running time (a partial or padded upload); which entry they map to is not in doubt.' if odd else '')
+             + (f' The newest {ATTENTION_MAX} are listed.' if len(todo) > ATTENTION_MAX else ''), '']
     if not todo:
         return '\n'.join(lines + ['Nothing is waiting.']) + '\n'
     lines += ['| | Fancaps | MyAnimeList | Status | why | |', '|:--:|:--|:--|:--|:--|:--|']
     for m in todo[:ATTENTION_MAX]:
-        why = m.get('note') or f'gallery length {m["length"]} ({m["duration_ratio"]:.2f}×)'
+        why = m.get('note') if m['status'] != 'exact' else f'gallery length {m["length"]} ({m["duration_ratio"]:.2f}×)'
         lines.append('| ' + ' | '.join([
             _cover(m, index),
             f'{link(m["fancaps_title"], m["fancaps_url"])}<br><sub>Fancaps {m["fancaps_movie_id"]}</sub>',
-            _mal_cell(m, index), STATUS_LABEL[m['status']], esc(why)[:160],
+            _mal_cell(m, index), STATUS_LABEL[m['status']], esc(why or '')[:160],
             link('details', index.page(movie_path(m['fancaps_movie_id'])))]) + ' |')
     return '\n'.join(lines) + '\n'
 
