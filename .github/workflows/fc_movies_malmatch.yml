@@ -1,0 +1,151 @@
+#file: noinspection YAMLSchemaValidation
+name: Fancaps Movies MAL Match
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: 'Dataset repository to publish to (empty means the default, deepghs/fancaps_anime_movies_malmatch)'
+        required: false
+        default: ''
+      source_revision:
+        description: 'Commit of the movies index to read the verdicts from (empty means its head)'
+        required: false
+        default: ''
+      max_time_limit:
+        description: 'Stop fetching entries after this duration (e.g. 3h, 20m)'
+        required: false
+        default: '3h'
+      deploy_span:
+        description: 'Minimum interval between two commits while results keep arriving'
+        required: false
+        default: '5m'
+      workers:
+        description: 'MyAnimeList entries fetched at the same time'
+        required: false
+        default: '8'
+      entry_refresh_days:
+        description: 'Fetch a MyAnimeList entry again when it was sampled longer ago than this'
+        required: false
+        default: '30'
+      movie_ids:
+        description: 'Only these Fancaps movie ids, separated by spaces (empty means every movie)'
+        required: false
+        default: ''
+      refresh_pages:
+        description: 'Rewrite every page from the tables'
+        required: false
+        default: 'false'
+      dry_run:
+        description: 'Build and audit everything, upload nothing'
+        required: false
+        default: 'false'
+  # Once a week, on Monday at 04:47 UTC, after the movies index run of 01:47 so it reads fresh verdicts. A run
+  # fetches only the MyAnimeList entries the tables do not hold yet and the ones sampled longest ago, asks no
+  # language model anything, and commits nothing when the verdicts did not change (see
+  # inf/fancaps/movies/malmatch.py). Runs never overlap: the concurrency group queues a second one behind the
+  # first.
+  # schedule:
+  #   - cron: '47 4 * * 1'
+
+concurrency:
+  group: fc-movies-malmatch
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  movies-malmatch:
+    name: Fancaps Movies MAL Match
+    runs-on: ${{ matrix.os }}
+    # GitHub hard-kills a job at 360 minutes; leave room for the final commit.
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - 'ubuntu-latest'
+        python-version:
+          - '3.11'
+
+    steps:
+      - name: Get system version for Linux
+        if: ${{ contains(matrix.os, 'ubuntu') }}
+        shell: bash
+        run: |
+          echo "OS_NAME=Linux" >> $GITHUB_ENV
+          echo "IS_WIN=" >> $GITHUB_ENV
+          echo "IS_MAC=" >> $GITHUB_ENV
+      - name: Set environment for Cpython
+        if: ${{ !contains(matrix.python-version, 'pypy') }}
+        shell: bash
+        run: |
+          echo "IS_PYPY=" >> $GITHUB_ENV
+      - name: Checkout code
+        uses: actions/checkout@v2
+        with:
+          fetch-depth: 20
+          submodules: 'recursive'
+      - name: Set up system dependencies on Linux
+        if: ${{ env.OS_NAME == 'Linux' }}
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tree wget curl make zip
+          sudo apt-get install -y git-lfs
+      - name: Set up python ${{ matrix.python-version }}
+        uses: actions/setup-python@v2
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Test the basic environment
+        shell: bash
+        run: |
+          python -V
+          pip --version
+          df -h /
+          free -h
+      - name: Run movies malmatch
+        env:
+          CI: 'true'
+          HF_ENDPOINT: ${{ secrets.HF_ENDPOINT }}
+          HF_HUB_ENABLE_HF_TRANSFER: '1'
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          REPOSITORY: ${{ github.event.inputs.repository || '' }}
+          SOURCE_REVISION: ${{ github.event.inputs.source_revision || '' }}
+          MAX_TIME_LIMIT: ${{ github.event.inputs.max_time_limit || '3h' }}
+          DEPLOY_SPAN: ${{ github.event.inputs.deploy_span || '5m' }}
+          WORKERS: ${{ github.event.inputs.workers || '8' }}
+          ENTRY_REFRESH_DAYS: ${{ github.event.inputs.entry_refresh_days || '30' }}
+          MOVIE_IDS: ${{ github.event.inputs.movie_ids || '' }}
+          REFRESH_PAGES: ${{ github.event.inputs.refresh_pages || 'false' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        shell: bash
+        run: |
+          EXTRA=()
+          if [ -n "$REPOSITORY" ]; then
+            EXTRA+=(--repository "$REPOSITORY")
+          fi
+          if [ -n "$SOURCE_REVISION" ]; then
+            EXTRA+=(--source-revision "$SOURCE_REVISION")
+          fi
+          for ID in $MOVIE_IDS; do
+            EXTRA+=(--movie-id "$ID")
+          done
+          if [ "$REFRESH_PAGES" = "true" ]; then
+            EXTRA+=(--refresh-pages)
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            EXTRA+=(--dry-run)
+          fi
+          python -m inf.fancaps.movies.malmatch \
+            --max-time-limit "$MAX_TIME_LIMIT" \
+            --deploy-span "$DEPLOY_SPAN" \
+            --workers "$WORKERS" \
+            --entry-refresh-days "$ENTRY_REFRESH_DAYS" \
+            "${EXTRA[@]}"
