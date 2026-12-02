@@ -40,11 +40,14 @@ on:
         description: 'Build and audit everything, upload nothing'
         required: false
         default: 'false'
-  # Once a week, kept off until the first supervised runs are verified. A run only touches shows that are new,
-  # changed on Fancaps, still unresolved, airing, or whose exact verdict is older than full_recheck_days, so a
-  # quiet week costs little. Runs never overlap: the concurrency group queues a second one behind the first.
-  # schedule:
-  #   - cron: '23 3 * * 1'
+  # Once a week, on Monday at 03:23 UTC, six hours after the daily Fancaps index run of the evening before, so the
+  # run sees an up-to-date index. A run only touches shows that are new, changed on Fancaps, still unresolved,
+  # airing, or whose exact verdict is older than full_recheck_days, and refetches the MAL entries that were
+  # sampled longest ago, which is about an hour of work in a normal week (see inf/fancaps/malmatch.py). Runs never
+  # overlap: the concurrency group queues a second one behind the first. A week that is skipped costs nothing but
+  # a few more shows the next time, because every commit of the dataset is a place to resume from.
+  schedule:
+    - cron: '23 3 * * 1'
 
 concurrency:
   group: fc-malmatch
