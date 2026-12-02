@@ -266,3 +266,60 @@ class TestAbsoluteLinks:
         open(path, 'w').write(text)  # pages of the old shape differ from what this code renders
         problems = audit_tree(tree, set())
         assert not any('README.md' in p and 'render' in p for p in problems)
+
+
+@pytest.mark.unittest
+class TestEpisodeSections:
+    """Episodes is one section, each MAL entry a subsection holding only its own episodes."""
+
+    @pytest.fixture()
+    def multi(self):
+        store = Store()
+        bangumi, rows = _show(20, 'Multi', ['exact', 'exact', 'exact', 'exact', 'unresolved', 'not_on_mal'], [1, 2])
+        rows[2]['mal_pairs'] = [dict(anime_id=2, episode_id=1)]
+        # one upload that holds the last episode of entry 2 and the first of entry 1
+        rows[3]['mal_pairs'] = [dict(anime_id=2, episode_id=2), dict(anime_id=1, episode_id=9)]
+        bangumi.update(exact_episodes=4, unresolved_episodes=1, not_on_mal_episodes=1, status='partial')
+        store.put_show(bangumi, rows)
+        store.put_anime(_anime(1, 'First', aired_from='2024-01-01'), [])
+        store.put_anime(_anime(2, 'Second', aired_from='2024-06-01'), [])
+        tables = store.tables()
+        return render_site(tables, RENDER_META)[show_path(20)]
+
+    @staticmethod
+    def _sections(page):
+        body = page.split('\n## Episodes', 1)[1]
+        parts = body.split('\n### ')
+        return {part.split('\n', 1)[0]: part for part in parts[1:]}
+
+    def test_one_subsection_per_entry_in_air_order_then_the_unmapped(self, multi):
+        titles = list(self._sections(multi))
+        assert [t.split(']')[0].lstrip('[') for t in titles[:2]] == ['First', 'Second']
+        assert titles[2] == 'Not mapped yet'
+
+    def test_every_episode_is_listed_exactly_once(self, multi):
+        body = multi.split('\n## Episodes', 1)[1]
+        for position in range(1, 7):
+            assert body.count(f'\n| {position} | [Episode {position}]') == 1
+
+    def test_an_entry_is_named_once_in_its_section_and_not_in_every_row(self, multi):
+        sections = self._sections(multi)
+        first = next(v for k, v in sections.items() if k.startswith('[First]'))
+        assert first.count('[First](') == 1  # only the heading; its rows say '#1', '#2' ...
+        assert 'Second' not in first
+
+    def test_a_pair_of_another_entry_names_its_entry(self, multi):
+        second = next(v for k, v in self._sections(multi).items() if k.startswith('[Second]'))
+        row = next(line for line in second.splitlines() if line.startswith('| 4 |'))
+        assert '#2' in row and '[First](https://myanimelist.net/anime/1/X) [#9]' in row
+
+    def test_unmapped_episodes_show_their_status_and_note(self, multi):
+        unmapped = self._sections(multi)['Not mapped yet']
+        assert '❓ unresolved' in unmapped and '🚫 not on MAL' in unmapped and 'no proof' in unmapped
+
+    def test_a_fully_mapped_show_has_no_unmapped_section(self):
+        store = Store()
+        store.put_show(*_show(21, 'Done', ['exact', 'exact'], [1]))
+        store.put_anime(_anime(1, 'First'), [])
+        page = render_site(store.tables(), RENDER_META)[show_path(21)]
+        assert 'Not mapped yet' not in page and page.count('\n### ') == 1

@@ -14,7 +14,7 @@ from .safety import safe_link_target
 from .tables import EVIDENCE, STATUS_ORDER, Tables
 
 #: Bumped when the pages change shape, so a run rewrites every page of an older render.
-RENDER_VERSION = 2
+RENDER_VERSION = 3
 REVISION = 'main'
 LATEST_SHOWS = 30
 SHOWS_PER_PAGE = 100
@@ -287,27 +287,54 @@ def render_show(b: dict, index: Index) -> str:
                          f'{esc(anime_facts(row))} | {esc(aired)} | {esc(row.get("status"))} | {role} |')
     else:
         lines.append('MyAnimeList has no entry for this show (yet).')
-    lines += ['', '## Episodes', '',
-              '| # | Fancaps episode | 📷 | MAL entry | MAL episode | status | evidence / note |',
-              '|--:|:--|--:|:--|:--|:--|:--|']
-    for e in index.episodes.get(b['fancaps_bangumi_id'], []):
-        anime_cells, episode_cells = [], []
-        for pair in e['mal_pairs']:
-            row = index.anime[pair['anime_id']]
-            anime_cells.append(f'{link(anime_title(row), row["mal_url"])} <sub>{pair["anime_id"]}</sub>')
-            k = pair['episode_id']
-            if k is None:
-                episode_cells.append('<i>no MAL episode</i>')
-            else:
-                detail = index.mal_ep.get((pair['anime_id'], k))
-                name = f'#{k} {detail["title"]}' if detail and detail.get('title') else f'#{k}'
-                episode_cells.append(link(name, mal_episode_url(row, detail, k)))
-        tail = e['evidence'] if e['status'] == 'exact' else e.get('note')
-        lines.append(f'| {e["position"]} | {link(e["fancaps_title"], e["fancaps_url"])} | '
-                     f'{e["image_count"] if e["image_count"] is not None else ""} | '
-                     f'{"<br>".join(anime_cells) or "—"} | {"<br>".join(episode_cells) or "—"} | '
-                     f'{STATUS_LABEL[e["status"]]} | {esc(tail)} |')
+    lines += ['', '## Episodes']
+    rows = index.episodes.get(b['fancaps_bangumi_id'], [])
+    # One subsection per MAL entry, so the entry is named once and its table only holds the episodes. An episode
+    # sits under the entry of its first pair; episodes without a pair (unresolved, not on MAL) come last.
+    groups: Dict[int, List[dict]] = {}
+    unmapped: List[dict] = []
+    for e in rows:
+        if e['mal_pairs']:
+            groups.setdefault(e['mal_pairs'][0]['anime_id'], []).append(e)
+        else:
+            unmapped.append(e)
+    for mal_id in list(b['mal_ids']) + [i for i in groups if i not in b['mal_ids']]:
+        if mal_id not in groups:
+            continue
+        entry = index.anime[mal_id]
+        lines += ['', f'### {link(anime_title(entry), entry["mal_url"])} <sub>MAL {mal_id} · '
+                      f'{esc(anime_facts(entry))}</sub>', '',
+                  '| # | Fancaps episode | 📷 | MAL episode | status | evidence |', '|--:|:--|--:|:--|:--|:--|']
+        for e in groups[mal_id]:
+            cells = [_mal_episode_cell(pair, mal_id, index) for pair in e['mal_pairs']]
+            lines.append(f'| {e["position"]} | {link(e["fancaps_title"], e["fancaps_url"])} | '
+                         f'{e["image_count"] if e["image_count"] is not None else ""} | '
+                         f'{"<br>".join(cells)} | {STATUS_LABEL[e["status"]]} | {esc(e["evidence"])} |')
+    if unmapped:
+        lines += ['', '### Not mapped yet', '',
+                  'These episodes are unresolved or not on MyAnimeList; they are checked again on every run.', '',
+                  '| # | Fancaps episode | 📷 | status | note |', '|--:|:--|--:|:--|:--|']
+        for e in unmapped:
+            lines.append(f'| {e["position"]} | {link(e["fancaps_title"], e["fancaps_url"])} | '
+                         f'{e["image_count"] if e["image_count"] is not None else ""} | '
+                         f'{STATUS_LABEL[e["status"]]} | {esc(e.get("note"))} |')
     return '\n'.join(lines) + '\n'
+
+
+def _mal_episode_cell(pair: dict, section_id: int, index: Index) -> str:
+    """The MAL episode of one pair. Inside the entry's own section the entry is not repeated; a pair that
+    belongs to another entry (an upload that spans two) names its entry."""
+    entry = index.anime[pair['anime_id']]
+    k = pair['episode_id']
+    if k is None:
+        text = '<i>no MAL episode</i>'
+    else:
+        detail = index.mal_ep.get((pair['anime_id'], k))
+        name = f'#{k} {detail["title"]}' if detail and detail.get('title') else f'#{k}'
+        text = link(name, mal_episode_url(entry, detail, k))
+    if pair['anime_id'] == section_id:
+        return text
+    return f'{link(anime_title(entry), entry["mal_url"])} {text}'
 
 
 def render_pages(tables: Tables, index: Index) -> Dict[str, str]:
