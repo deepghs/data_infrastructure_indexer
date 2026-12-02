@@ -49,8 +49,9 @@ class RemoteRepo:
         self.client = get_hf_client()
         self.files: Dict[str, Dict[str, Optional[str]]] = {}
         self.head: Optional[str] = None
-        #: Seconds to wait for a commit to appear after the answer was lost (a 504 or a dropped connection).
-        self.landing_wait = 480.0
+        #: Seconds to wait for a commit to appear after the answer was lost (a 504 or a dropped connection);
+        #: None sizes the wait by the commit, see :meth:`landing_seconds`.
+        self.landing_wait: Optional[float] = None
 
     def ensure(self, private: bool = True) -> bool:
         """Create the repository when it does not exist yet (never in a dry run). Returns whether it exists."""
@@ -112,13 +113,21 @@ class RemoteRepo:
         deleted = sorted(p for p in self.files if p not in final)
         return dict(changed=sorted(changed), deleted=deleted, hashes=hashes, keep=sorted(keep))
 
-    def wait_for_landing(self, files: Dict[str, str], keep: Iterable[str], interval: float = 30.0) -> Optional[dict]:
-        """Poll the repository until it holds the staged state, for at most ``landing_wait`` seconds.
+    def landing_seconds(self, plan: dict) -> float:
+        """How long to wait for a commit: the hub needs about half a second per changed file (a commit of two
+        thousand and seven hundred files took fifteen minutes), at least eight and at most thirty minutes."""
+        if self.landing_wait is not None:
+            return self.landing_wait
+        return min(1800.0, max(480.0, 0.5 * (len(plan['changed']) + len(plan['deleted']))))
+
+    def wait_for_landing(self, files: Dict[str, str], keep: Iterable[str], seconds: float,
+                         interval: float = 30.0) -> Optional[dict]:
+        """Poll the repository until it holds the staged state, for at most ``seconds``.
 
         Returns None once it does (the commit landed), else the plan still left to send. A request whose answer
         was lost is usually still being processed by the hub; sending it again meanwhile only adds load.
         """
-        deadline = time.time() + self.landing_wait
+        deadline = time.time() + seconds
         while True:
             try:
                 self.refresh()
@@ -162,9 +171,10 @@ class RemoteRepo:
                 answer_lost = status == 504 or (status is None and 'Error while uploading' not in str(err))
                 if answer_lost:
                     # the answer was lost, the request is probably still being processed: wait for it to land
+                    seconds = self.landing_seconds(plan)
                     logging.warning(f'Commit failed ({attempt}/{attempts}): {err!r}; waiting up to '
-                                    f'{self.landing_wait:.0f}s for it to land')
-                    remaining = self.wait_for_landing(files, plan['keep'])
+                                    f'{seconds:.0f}s for it to land')
+                    remaining = self.wait_for_landing(files, plan['keep'], seconds)
                     if remaining is None:
                         logging.info('The failed commit had landed on the hub after all.')
                         return self.head

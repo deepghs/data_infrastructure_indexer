@@ -173,3 +173,12 @@ class TestCommit:
         hub.create_commit = failing_upload
         assert r.commit(files, r.plan(files, set()), 'msg') == 'head1'
         assert clock[0] < 120, 'nothing could have landed, so there is nothing to wait 480 seconds for'
+
+    def test_the_wait_grows_with_the_size_of_the_commit(self, repo):
+        r, _, _ = repo
+        r.landing_wait = None
+        assert r.landing_seconds(dict(changed=['a'] * 10, deleted=[])) == 480.0
+        assert r.landing_seconds(dict(changed=['a'] * 2712, deleted=[])) == 1356.0  # the incident: 15 minutes needed
+        assert r.landing_seconds(dict(changed=['a'] * 90000, deleted=[])) == 1800.0
+        r.landing_wait = 5.0
+        assert r.landing_seconds(dict(changed=['a'] * 2712, deleted=[])) == 5.0
