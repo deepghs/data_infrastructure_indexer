@@ -40,14 +40,16 @@ on:
         description: 'Build and audit everything, upload nothing'
         required: false
         default: 'false'
-  # Once a week, on Monday at 03:23 UTC, six hours after the daily Fancaps index run of the evening before, so the
-  # run sees an up-to-date index. A run only touches shows that are new, changed on Fancaps, still unresolved,
-  # airing, or whose exact verdict is older than full_recheck_days, and refetches the MAL entries that were
-  # sampled longest ago, which is about an hour of work in a normal week (see inf/fancaps/malmatch.py). Runs never
-  # overlap: the concurrency group queues a second one behind the first. A week that is skipped costs nothing but
-  # a few more shows the next time, because every commit of the dataset is a place to resume from.
+  # Once a week, on Monday at 06:23 UTC, about three hours after the daily Fancaps index run that GitHub starts
+  # in the small hours (its nominal 21:17 UTC slot is regularly served five to ten hours late), so the run
+  # sees an up-to-date index. A scheduled run also waits for a running index run, see the step below. A run
+  # only touches shows that are new, changed on Fancaps, still unresolved, airing, or whose exact verdict is
+  # older than full_recheck_days, and refetches the MAL entries that were sampled longest ago, which is about
+  # an hour of work in a normal week (see inf/fancaps/malmatch.py). Runs never overlap: the concurrency group
+  # queues a second one behind the first. A week that is skipped costs nothing but a few more shows the next
+  # time, because every commit of the dataset is a place to resume from.
   schedule:
-    - cron: '23 3 * * 1'
+    - cron: '23 6 * * 1'
 
 concurrency:
   group: fc-malmatch
@@ -55,6 +57,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   malmatch:
@@ -111,6 +114,31 @@ jobs:
           pip --version
           df -h /
           free -h
+      - name: Wait for the index run
+        # GitHub starts scheduled runs late (the daily Fancaps index, nominally 21:17 UTC, has been started
+        # between 02:00 and 10:00 UTC), so the time offset alone cannot promise that the index run is over. A
+        # scheduled run therefore waits, at most 30 minutes (an index run takes a few minutes), while a run of
+        # the index workflow is running or queued, and reads the data it left.
+        if: ${{ github.event_name == 'schedule' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INDEX_WORKFLOW: fc_index.yml
+        run: |
+          for I in $(seq 1 30); do
+            BUSY=0
+            for STATUS in in_progress queued; do
+              N=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$INDEX_WORKFLOW" --status "$STATUS" \
+                --json databaseId --jq length)
+              BUSY=$((BUSY + N))
+            done
+            if [ "$BUSY" = "0" ]; then
+              echo "No $INDEX_WORKFLOW run is active."
+              break
+            fi
+            echo "$BUSY run(s) of $INDEX_WORKFLOW active, waiting ($I/30)."
+            sleep 60
+          done
       - name: Run malmatch
         env:
           CI: 'true'

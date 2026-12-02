@@ -40,11 +40,11 @@ on:
         description: 'Build and audit everything, upload nothing'
         required: false
         default: 'false'
-  # Once a week, on Monday at 04:47 UTC, after the movies index run of 01:47 so it reads fresh verdicts. A run
-  # fetches only the MyAnimeList entries the tables do not hold yet and the ones sampled longest ago, asks no
-  # language model anything, and commits nothing when the verdicts did not change (see
-  # inf/fancaps/movies/malmatch.py). Runs never overlap: the concurrency group queues a second one behind the
-  # first.
+  # Once a week, on Monday at 04:47 UTC, three hours after the movies index run of 01:47 UTC so it reads fresh
+  # verdicts; a scheduled run also waits for a running index run, see the step below. A run fetches only the
+  # MyAnimeList entries the tables do not hold yet and the ones sampled longest ago, asks no language model
+  # anything, and commits nothing when the verdicts did not change (see inf/fancaps/movies/malmatch.py). Runs
+  # never overlap: the concurrency group queues a second one behind the first.
   schedule:
     - cron: '47 4 * * 1'
 
@@ -54,6 +54,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   movies-malmatch:
@@ -110,6 +111,31 @@ jobs:
           pip --version
           df -h /
           free -h
+      - name: Wait for the index run
+        # GitHub starts scheduled runs late (the daily Fancaps index, nominally 21:17 UTC, has been started
+        # between 02:00 and 10:00 UTC), so the time offset alone cannot promise that the index run is over. A
+        # scheduled run therefore waits, at most 30 minutes (an index run takes a few minutes), while a run of
+        # the index workflow is running or queued, and reads the data it left.
+        if: ${{ github.event_name == 'schedule' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INDEX_WORKFLOW: fc_movies_index.yml
+        run: |
+          for I in $(seq 1 30); do
+            BUSY=0
+            for STATUS in in_progress queued; do
+              N=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$INDEX_WORKFLOW" --status "$STATUS" \
+                --json databaseId --jq length)
+              BUSY=$((BUSY + N))
+            done
+            if [ "$BUSY" = "0" ]; then
+              echo "No $INDEX_WORKFLOW run is active."
+              break
+            fi
+            echo "$BUSY run(s) of $INDEX_WORKFLOW active, waiting ($I/30)."
+            sleep 60
+          done
       - name: Run movies malmatch
         env:
           CI: 'true'
