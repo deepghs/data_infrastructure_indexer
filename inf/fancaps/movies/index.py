@@ -44,7 +44,7 @@ from inf.utils.safe import configure_hf_http_backend, safe_hf_hub_download
 from .judge import decide, duration_ratio, movie_year
 from .ledger import PIPELINE_VERSION, input_hash, now, probe_due, recheck_reason, summarize
 from .site import Movie, MovieClient, movie_fetcher
-from .stage import audit_tree, build_tree
+from .stage import FORMAT_VERSION, audit_tree, build_tree
 from .table import empty_table, movie_rows, read_table, replace_movies
 
 DEFAULT_REPOSITORY = 'deepghs/fancaps_anime_movies_index'
@@ -94,7 +94,10 @@ def process_movie(client: MovieClient, sources: Sources, llm: Optional[LlmClient
         return counted['count'].images
 
     if reason is not None:
-        result = decider(sources, llm, movie.title, count_images)
+        # a skip of a recent movie that comes due again stands while the evidence is the same; every other
+        # reason (a pending or an old verdict, a rename, a new pipeline) is decided from scratch
+        reuse = prev if reason and reason.startswith('skip verdict of a recent') else None
+        result = decider(sources, llm, movie.title, count_images, reuse)
         verdict = result['verdict']
         if prev and prev.get('verdict') == 'include' and verdict == 'pending':
             # an indecisive recheck must not undo a verdict that was settled; look again after the next interval
@@ -143,10 +146,24 @@ def plan_work(listing: Dict[int, Movie], ledger: Dict[str, dict], this_year: int
     return todo
 
 
+def list_with_retries(client: MovieClient, attempts: int = 6, wait: float = 60.0) -> Dict[int, Movie]:
+    """The site's movie list; a listing page the site answers with a server error is tried again later."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return client.movie_list()
+        except SiteBlocked:
+            raise
+        except SiteError as err:
+            if attempt == attempts:
+                raise
+            logging.warning(f'Listing failed ({attempt}/{attempts}): {err}; trying again in {wait:.0f}s')
+            time.sleep(wait * attempt)
+
+
 def load_remote(repo: RemoteRepo, work: str):
-    """``(ledger, table, listing stamp)`` of the head commit; empty when the repository has none yet."""
+    """``(ledger, table, listing stamp, format version)`` of the head commit; empty when the repository has none yet."""
     if 'meta.json' not in repo.files:
-        return {}, empty_table(), None
+        return {}, empty_table(), None, None
     meta_path = safe_hf_hub_download(repo.client, repo.repo_id, 'meta.json', repo_type='dataset',
                                      revision=repo.head, local_dir=work)
     with open(meta_path, encoding='utf-8') as f:
@@ -159,7 +176,7 @@ def load_remote(repo: RemoteRepo, work: str):
             table = read_table(path)
         except EntryNotFoundError:
             pass
-    return meta['movies'], table, (meta.get('listing') or {}).get('checked_at')
+    return meta['movies'], table, (meta.get('listing') or {}).get('checked_at'), meta.get('format_version')
 
 
 def sync(repository: str, max_time_limit: Optional[float] = 5 * 3600, deploy_span: float = 600.0, workers: int = 12,
@@ -197,17 +214,20 @@ def sync(repository: str, max_time_limit: Optional[float] = 5 * 3600, deploy_spa
     this_year = datetime.datetime.now(datetime.timezone.utc).year
 
     with TemporaryDirectory() as work:
-        ledger, table, published_stamp = load_remote(repo, work)
+        ledger, table, published_stamp, published_format = load_remote(repo, work)
         logging.info(f'Ledger loaded: {plural_word(len(ledger), "movie")}, {plural_word(table.num_rows, "image")} '
                      f'in the table.')
         client.ensure_access()
-        listing = client.movie_list()
+        listing = list_with_retries(client)
         if ledger and len(listing) < MIN_LISTING_SHARE * len(ledger):
             raise SiteError(f'The site lists {len(listing)} movies but {len(ledger)} are known; refusing to go on '
                             f'with what looks like a partial listing.')
         logging.info(f'The site lists {plural_word(len(listing), "movie")}.')
         published = json.dumps({k: {f: v for f, v in e.items() if f != 'probed_at'} for k, e in ledger.items()},
                                sort_keys=True)
+        if ledger and published_format != FORMAT_VERSION:
+            published = None  # the files of the head commit were written by another layout: write them all again
+            logging.info(f'The head commit has format {published_format}, this run writes {FORMAT_VERSION}.')
         for key, entry in ledger.items():
             if int(key) not in listing:
                 entry['gone'] = True

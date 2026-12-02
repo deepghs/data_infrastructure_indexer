@@ -24,8 +24,9 @@ from typing import Dict, Optional
 PIPELINE_VERSION = 1
 VERDICTS = ('include', 'skip', 'pending')
 TIME_FORMAT = '%Y-%m-%dT%H:%M:%SZ'
-#: A movie this young (or of unknown age) is rechecked as often as an unsettled one.
-RECENT_YEARS = 2
+#: A skipped movie this young is rechecked as often as an unsettled one; MAL lists a film a few months late.
+#: A movie without a year in its title is an old one and is not recent.
+RECENT_YEARS = 1
 
 
 def now() -> str:
@@ -59,7 +60,7 @@ def recheck_reason(prev: Optional[dict], current_hash: str, year: Optional[int],
     if verdict == 'pending' and age >= recheck_days:
         return f'pending verdict is {age:.1f} days old'
     if verdict == 'skip':
-        recent = year is None or year >= this_year - RECENT_YEARS
+        recent = year is not None and year >= this_year - RECENT_YEARS
         if recent and age >= recheck_days:
             return f'skip verdict of a recent movie is {age:.1f} days old'
     if age >= full_recheck_days:

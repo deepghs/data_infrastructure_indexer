@@ -12,10 +12,13 @@ from typing import Dict, List
 import pyarrow as pa
 
 from .ledger import PIPELINE_VERSION, VERDICTS, length_class, summarize
+from .readme import compute_stats, render_figures, render_readme
 from .table import check_table, read_table, row_counts, write_table
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 FILES = ('movies.parquet', 'movies.json', 'README.md', 'meta.json')
+FIGURE_NAMES = tuple(f'figures/{name}' for name in (
+    'images_per_movie.png', 'movies_per_year.png', 'top_movies.png', 'growth.png'))
 
 
 def sha256_of(path: str) -> str:
@@ -37,57 +40,11 @@ def included(ledger: Dict[str, dict]) -> List[dict]:
     return out
 
 
-def render_readme(ledger: Dict[str, dict]) -> str:
-    s = summarize(ledger)
-    v = s['verdicts']
-    lines = [
-        '# Fancaps anime movies index',
-        '',
-        'Screenshots of the movies on [fancaps.net/movies](https://fancaps.net/movies/) that have an entry on '
-        'MyAnimeList. The section is mostly live action; every movie is first matched to MyAnimeList and only '
-        'the ones MyAnimeList knows are read. Any country and any style of animation counts, as long as '
-        'MyAnimeList lists the work (Movie, OVA, ONA, Special and TV Special).',
-        '',
-        '## Files',
-        '',
-        '| File | Content |',
-        '| --- | --- |',
-        '| `movies.parquet` | One row per screenshot: `id`, `url` (the original), `thumbnail_url`, `movie_id`, '
-        '`movie_name`, `movie_url`. Sorted by `id` descending. |',
-        '| `movies.json` | The movies in the table with their MyAnimeList ids, screenshot counts and how the '
-        'gallery length compares with the MyAnimeList length (`ok`, `short`, `long`). |',
-        '| `meta.json` | The ledger: the verdict on **every** movie of the site, taken in or skipped, with '
-        'the reason, the MyAnimeList ids and when it was decided. It is what makes a run incremental. |',
-        '',
-        'Image ids share their number space with the anime index (`deepghs/fancaps_index`) but name different '
-        'files, so the two tables must not be merged. The `url` column points at the right place.',
-        '',
-        '## Status',
-        '',
-        '| | Movies |',
-        '| --- | ---: |',
-        f'| Decided so far | {s["movies"]} |',
-        f'| Taken in (`include`) | {v["include"]} |',
-        f'| Skipped, no MyAnimeList entry (`skip`) | {v["skip"]} |',
-        f'| Not settled yet (`pending`) | {v["pending"]} |',
-        f'| Screenshots in the table | {s["rows"]} |',
-        '',
-        'A skipped movie is not skipped for good: MyAnimeList is often late, so recent movies are decided '
-        'again every week and older ones every few months. A taken-in movie whose gallery grew is read again.',
-        '',
-    ]
-    if s['length']:
-        lines += ['Gallery length against MyAnimeList, taken-in movies: ' +
-                  ', '.join(f'{k} {n}' for k, n in s['length'].items()) +
-                  '. `short` and `long` galleries are partial or padded on Fancaps; they are kept.', '']
-    lines += ['## Reasons', '', '| Verdict and reason | Movies |', '| --- | ---: |']
-    lines += [f'| `{k}` | {n} |' for k, n in s['reasons'].items()]
-    return '\n'.join(lines) + '\n'
-
-
 def build_tree(ledger: Dict[str, dict], table: pa.Table, tree: str, listing_stamp: str) -> Dict[str, str]:
     """Write the four files under ``tree``; ``{repository path: local path}``."""
     os.makedirs(tree, exist_ok=True)
+    if table.num_rows:  # the card is rendered from the table as it will be read back
+        table = table.sort_by([('id', 'descending')])
     counts = row_counts(table)
     for key, entry in ledger.items():
         entry['rows'] = counts.get(int(key), 0)
@@ -95,8 +52,11 @@ def build_tree(ledger: Dict[str, dict], table: pa.Table, tree: str, listing_stam
     with open(os.path.join(tree, 'movies.json'), 'w', encoding='utf-8', newline='\n') as f:
         json.dump(included(ledger), f, ensure_ascii=False, indent=1)
     with open(os.path.join(tree, 'README.md'), 'w', encoding='utf-8', newline='\n') as f:
-        f.write(render_readme(ledger))
+        f.write(render_readme(ledger, table))
     files = {name: os.path.join(tree, name) for name in FILES if name != 'meta.json'}
+    if table.num_rows:
+        render_figures(compute_stats(ledger, table), os.path.join(tree, 'figures'))
+        files.update({name: os.path.join(tree, *name.split('/')) for name in FIGURE_NAMES})
     rows_by_file = {'movies.parquet': table.num_rows}
     meta = dict(
         format_version=FORMAT_VERSION, pipeline_version=PIPELINE_VERSION,
@@ -151,7 +111,7 @@ def audit_tree(tree: str) -> List[str]:
         if json.load(f) != included(ledger):
             problems.append('movies.json is not what the ledger says')
     with open(os.path.join(tree, 'README.md'), encoding='utf-8') as f:
-        if f.read() != render_readme(ledger):
+        if f.read() != render_readme(ledger, table):
             problems.append('README.md is not what the ledger says')
     if meta['counts'] != summarize(ledger):
         problems.append('counts in meta.json are not what the ledger says')

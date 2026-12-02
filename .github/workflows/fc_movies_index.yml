@@ -44,13 +44,13 @@ on:
         description: 'Build and audit everything, upload nothing'
         required: false
         default: 'false'
-  # Meant to run once a week, but not switched on yet: the schedule stays commented out until the first runs
-  # have been looked at, and the workflow is started by hand with workflow_dispatch. A run decides only the
-  # movies that are new, renamed or whose verdict is due, and looks at the gallery of each movie already taken
-  # in with one request, so a normal week is a few minutes (see inf/fancaps/movies/index.py). Runs never overlap:
-  # the concurrency group queues a second one behind the first.
-  # schedule:
-  #   - cron: '47 3 * * 1'
+  # Once a week, on Monday at 01:47 UTC, ahead of the movies MAL match that follows it. A run decides only the
+  # movies that are new, renamed, unsettled, recently released and skipped, or whose verdict is older than
+  # full_recheck_days, and looks at the gallery of each movie already taken in with one request, so a normal week
+  # is a few minutes (see inf/fancaps/movies/index.py). Runs never overlap: the concurrency group queues a
+  # second one behind the first.
+  schedule:
+    - cron: '47 1 * * 1'
 
 concurrency:
   group: fc-movies-index

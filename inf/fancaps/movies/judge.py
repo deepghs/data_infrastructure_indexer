@@ -220,12 +220,14 @@ def _result(verdict: str, reason: str, method: str, **extra) -> dict:
 
 
 def decide(sources: Sources, client: Optional[LlmClient], title: str,
-           count_images: Callable[[], int]) -> dict:
+           count_images: Callable[[], int], previous: Optional[dict] = None) -> dict:
     """The verdict on one movie: ``verdict`` (include / skip / pending), ``reason``, ``method``, ``mal_ids``,
     ``candidate_mal_ids``, ``images`` (None when the gallery was never counted) and ``ratio``.
 
     :param count_images: Reads the exact screenshot count; called at most once and only when the title has a
         close hit, so the movies nobody could confuse with an anime cost no request to Fancaps.
+    :param previous: The ledger entry of an earlier verdict that may stand again. A movie the models found not
+        on MAL stays skipped, without asking them again, while the search still returns the same close hits.
     :raises RuntimeError: MAL could not be searched or read; the movie is not recorded and is tried again.
     """
     cands = mal_candidates(sources, title)
@@ -233,6 +235,9 @@ def decide(sources: Sources, client: Optional[LlmClient], title: str,
     if not near_hits:
         return _result('skip', 'no_similar_title', 'rule')
     near = [c['mal_id'] for c in near_hits][:3]
+    if (previous and previous.get('verdict') == 'skip' and previous.get('reason') == 'not_on_mal'
+            and sorted(previous.get('candidate_mal_ids') or []) == sorted(near)):
+        return _result('skip', 'not_on_mal', 'agent', candidate_mal_ids=near)
     images = count_images()
     chosen = rule_decide(title, cands, images)
     if chosen is not None:

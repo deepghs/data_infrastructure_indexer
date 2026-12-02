@@ -182,8 +182,8 @@ class TestLedger:
         assert 'pending' in self.check(entry('pending', 7))
 
     def test_recent_skip_is_rechecked_weekly_old_skip_quarterly(self):
+        assert self.check(entry('skip', 8), year=None) is None  # no year: an old movie
         assert 'recent' in self.check(entry('skip', 8), year=2025)
-        assert 'recent' in self.check(entry('skip', 8), year=None)
         assert self.check(entry('skip', 8), year=2010) is None
         assert 'skip verdict' in self.check(entry('skip', 91), year=2010)
 

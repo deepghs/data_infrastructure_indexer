@@ -116,6 +116,18 @@ class TestJudge:
         assert (result['verdict'], result['reason']) == ('pending', 'judges_disagree')
         assert result['candidate_mal_ids'] == [2]
 
+    def test_a_recent_skip_stands_while_the_evidence_is_the_same(self):
+        llm = FakeLlm({'m1': answer('not_on_mal'), 'm2': answer('not_on_mal')})
+        sources = FakeSources([mal(3, 'Starship Troopers', 1988, english='Starship Troopers')])
+        first = J.decide(sources, llm, 'Starship Troopers', counter(5000))
+        calls = llm.calls
+        again = J.decide(sources, llm, 'Starship Troopers', counter(5000), previous=dict(first))
+        assert again['verdict'] == 'skip' and llm.calls == calls  # nobody was asked again
+        richer = FakeSources([mal(3, 'Starship Troopers', 1988, english='Starship Troopers'),
+                              mal(4, 'Starship Troopers 2', 2004)])
+        J.decide(richer, llm, 'Starship Troopers', counter(5000), previous=dict(first))
+        assert llm.calls > calls  # a new close hit is new evidence
+
     def test_both_not_on_mal_skips(self):
         llm = FakeLlm({'m1': answer('not_on_mal'), 'm2': answer('not_on_mal')})
         sources = FakeSources([mal(3, 'Starship Troopers', 1988, english='Starship Troopers')])
@@ -163,7 +175,7 @@ class TestStage:
     def test_consistent_tree_passes(self, tmp_path):
         ledger, table = make_ledger_and_table()
         files = G.build_tree(ledger, table, str(tmp_path), '2026-12-02T00:00:00Z')
-        assert set(files) == set(G.FILES)
+        assert set(files) == set(G.FILES) | set(G.FIGURE_NAMES)
         assert G.audit_tree(str(tmp_path)) == []
         assert ledger['1']['rows'] == 2
         assert json.load(open(tmp_path / 'movies.json'))[0]['images'] == 2
@@ -220,7 +232,7 @@ class FakeClient:
 
 
 def decider_for(table):
-    def decider(sources, llm, title, count_images):
+    def decider(sources, llm, title, count_images, previous=None):
         verdict = table[title]
         if verdict != 'skip':
             count_images()
@@ -289,6 +301,23 @@ class TestProcess:
         assert out.entry['verdict'] == 'include' and 'not settled' in out.entry['note'] and not out.drop
 
 
+@pytest.mark.unittest
+def test_listing_is_retried(monkeypatch):
+    monkeypatch.setattr(IDX.time, 'sleep', lambda s: None)
+    calls = {'n': 0}
+
+    class Flaky(FakeClient):
+        def movie_list(self):
+            calls['n'] += 1
+            if calls['n'] < 3:
+                raise IDX.SiteError('https://fancaps.net/movies/showList.php?s=1 failed: HTTP 500')
+            return super().movie_list()
+
+    assert IDX.list_with_retries(Flaky({1: Movie(1, 'A', 'u')}, {})) == {1: Movie(1, 'A', 'u')} and calls['n'] == 3
+    with pytest.raises(IDX.SiteError):
+        IDX.list_with_retries(Flaky({}, {}), attempts=1) if calls.update(n=0) is None else None
+
+
 class FakeRepo(RemoteRepo):
     """A hub that keeps the committed files in a directory."""
     store = None
@@ -308,8 +337,10 @@ class FakeRepo(RemoteRepo):
     @staticmethod
     def snapshot():
         files = {}
-        for name in os.listdir(FakeRepo.store):
-            files[name] = G_hashes(os.path.join(FakeRepo.store, name))
+        for root, _, names in os.walk(FakeRepo.store):
+            for name in names:
+                path = os.path.join(root, name)
+                files[os.path.relpath(path, FakeRepo.store).replace(os.sep, '/')] = G_hashes(path)
         return files, f'rev{len(FakeRepo.log)}'
 
     log = []
@@ -320,6 +351,7 @@ class FakeRepo(RemoteRepo):
         for name in plan['deleted']:
             os.remove(os.path.join(FakeRepo.store, name))
         for name in plan['changed']:
+            os.makedirs(os.path.dirname(os.path.join(FakeRepo.store, name)), exist_ok=True)
             shutil.copyfile(files[name], os.path.join(FakeRepo.store, name))
         FakeRepo.log.append(message)
         self.refresh()
@@ -358,7 +390,7 @@ class TestSync:
         verdicts = {'Ne Zha (2019)': 'include', 'Reality Bites (1994)': 'skip', 'Moon Man (2022)': 'pending'}
         self.run(client, verdicts)
         files, head = hub.snapshot()
-        assert set(files) == set(G.FILES) and hub.log
+        assert set(files) == set(G.FILES) | set(G.FIGURE_NAMES) and hub.log
         meta = json.load(open(os.path.join(hub.store, 'meta.json')))
         assert meta['exist_movie_ids'] == [1]
         assert {k: e['verdict'] for k, e in meta['movies'].items()} == {'1': 'include', '2': 'skip', '3': 'pending'}
@@ -386,6 +418,24 @@ class TestSync:
         assert meta['exist_movie_ids'] == [1, 3]
         assert G.audit_tree(hub.store) == []
 
+    def test_older_layout_is_written_again(self, hub):
+        client = FakeClient(self.movies(), {'u1': list(range(100, 140)), 'u3': list(range(500, 510))})
+        verdicts = {'Ne Zha (2019)': 'include', 'Reality Bites (1994)': 'skip', 'Moon Man (2022)': 'skip'}
+        self.run(client, verdicts)
+        commits = len(hub.log)
+        self.run(client, {})
+        assert len(hub.log) == commits  # nothing changed, nothing committed
+        meta_path = os.path.join(hub.store, 'meta.json')
+        meta = json.load(open(meta_path))
+        meta['format_version'] = G.FORMAT_VERSION - 1
+        json.dump(meta, open(meta_path, 'w'))
+        with open(os.path.join(hub.store, 'README.md'), 'w') as f:
+            f.write('stale card')
+        self.run(client, {})
+        assert len(hub.log) == commits + 1
+        assert open(os.path.join(hub.store, 'README.md')).read().startswith('---')
+        assert G.audit_tree(hub.store) == []
+
     def test_partial_listing_is_refused(self, hub):
         client = FakeClient(self.movies(), {'u1': [1], 'u3': [2]})
         self.run(client, {'Ne Zha (2019)': 'include', 'Reality Bites (1994)': 'skip', 'Moon Man (2022)': 'include'})
@@ -396,11 +446,11 @@ class TestSync:
     def test_failed_movie_is_left_for_the_next_run(self, hub):
         client = FakeClient(self.movies(), {'u1': [1, 2], 'u3': [3]})
 
-        def decider(sources, llm, title, count_images):
+        def decider(sources, llm, title, count_images, previous=None):
             if title.startswith('Moon'):
                 raise RuntimeError('MAL search http 503')
             return decider_for({'Ne Zha (2019)': 'include', 'Reality Bites (1994)': 'skip'})(
-                sources, llm, title, count_images)
+                sources, llm, title, count_images, previous)
 
         IDX.sync('x/y', workers=1, deploy_span=0.0, max_time_limit=None, client=client, sources=FakeSources([ZHA]),
                  llm=None, decider=decider)
