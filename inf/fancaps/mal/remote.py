@@ -49,6 +49,8 @@ class RemoteRepo:
         self.client = get_hf_client()
         self.files: Dict[str, Dict[str, Optional[str]]] = {}
         self.head: Optional[str] = None
+        #: Seconds to wait for a commit to appear after the answer was lost (a 504 or a dropped connection).
+        self.landing_wait = 480.0
 
     def ensure(self, private: bool = True) -> bool:
         """Create the repository when it does not exist yet (never in a dry run). Returns whether it exists."""
@@ -61,17 +63,27 @@ class RemoteRepo:
         return True
 
     def refresh(self) -> None:
-        """Read the hashes of every file and the head commit."""
+        """Read the hashes of every file and the head commit, as one consistent snapshot.
+
+        A commit can land between listing the files and reading the head, which would pair new files with the
+        old head and make the next commit's parent stale, so the head is read before and after and the read is
+        repeated until both agree.
+        """
         self.files, self.head = {}, None
         try:
-            self.head = self.client.dataset_info(self.repo_id).sha
-            for item in self.client.list_repo_tree(self.repo_id, repo_type='dataset', recursive=True):
-                if not hasattr(item, 'blob_id'):  # a directory
-                    continue
-                lfs = getattr(item, 'lfs', None)
-                self.files[item.path] = dict(sha1=item.blob_id, sha256=lfs.sha256 if lfs else None)
+            for _ in range(4):
+                head = self.client.dataset_info(self.repo_id).sha
+                files = {}
+                for item in self.client.list_repo_tree(self.repo_id, repo_type='dataset', recursive=True):
+                    if not hasattr(item, 'blob_id'):  # a directory
+                        continue
+                    lfs = getattr(item, 'lfs', None)
+                    files[item.path] = dict(sha1=item.blob_id, sha256=lfs.sha256 if lfs else None)
+                self.files, self.head = files, head
+                if self.client.dataset_info(self.repo_id).sha == head:
+                    break
         except RepositoryNotFoundError:
-            pass
+            self.files, self.head = {}, None
 
     def paths(self, prefix: str = '') -> Set[str]:
         return {p for p in self.files if p.startswith(prefix)}
@@ -100,6 +112,26 @@ class RemoteRepo:
         deleted = sorted(p for p in self.files if p not in final)
         return dict(changed=sorted(changed), deleted=deleted, hashes=hashes, keep=sorted(keep))
 
+    def wait_for_landing(self, files: Dict[str, str], keep: Iterable[str], interval: float = 30.0) -> Optional[dict]:
+        """Poll the repository until it holds the staged state, for at most ``landing_wait`` seconds.
+
+        Returns None once it does (the commit landed), else the plan still left to send. A request whose answer
+        was lost is usually still being processed by the hub; sending it again meanwhile only adds load.
+        """
+        deadline = time.time() + self.landing_wait
+        while True:
+            try:
+                self.refresh()
+                plan = self.plan(files, keep)
+                if not plan['changed'] and not plan['deleted']:
+                    return None
+            except Exception as err:  # an overloaded hub may fail the listing too; keep waiting
+                logging.warning(f'Could not read the repository while waiting: {err!r}')
+                plan = None
+            if time.time() >= deadline:
+                return plan if plan is not None else self.plan(files, keep)
+            time.sleep(interval)
+
     def commit(self, files: Dict[str, str], plan: dict, message: str, attempts: int = 5) -> Optional[str]:
         """Commit a plan. Returns the commit id, or None when there was nothing to do (or a dry run).
 
@@ -126,6 +158,18 @@ class RemoteRepo:
                 status = _get_error_status_code(err)
                 if attempt >= attempts or status in _FATAL_STATUS:
                     raise
+                # an upload of one file failing happens before the commit is sent, so nothing can have landed
+                answer_lost = status == 504 or (status is None and 'Error while uploading' not in str(err))
+                if answer_lost:
+                    # the answer was lost, the request is probably still being processed: wait for it to land
+                    logging.warning(f'Commit failed ({attempt}/{attempts}): {err!r}; waiting up to '
+                                    f'{self.landing_wait:.0f}s for it to land')
+                    remaining = self.wait_for_landing(files, plan['keep'])
+                    if remaining is None:
+                        logging.info('The failed commit had landed on the hub after all.')
+                        return self.head
+                    plan = remaining
+                    continue
                 wait = 30 * attempt
                 logging.warning(f'Commit failed ({attempt}/{attempts}): {err!r}; looking at the repository in '
                                 f'{wait}s before trying again')
