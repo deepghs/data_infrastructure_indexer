@@ -6,15 +6,19 @@ the page on disk, and the hash of every generated file is compared with ``meta.j
 """
 import json
 import os
+import re
 from collections import Counter
 from typing import Dict, List, Set
 
-from .render import render_site, summarize
+from ditk import logging
+
+from .render import RENDER_VERSION, render_site, summarize
 from .safety import MAL_HOSTS, host_in, is_http_url
 from .snapshot import GENERATED_ROOTS, sha256_of
 from .tables import EPISODE_STATUSES, EVIDENCE, STATUS_ORDER, Tables, cover_path, show_status
 
 _MAX_PROBLEMS = 40
+_LINK_TARGET = re.compile(r'\]\(([^)\s]*)\)|(?:src|href)="([^"]*)"')
 
 
 def _walk_generated(tree: str) -> Dict[str, str]:
@@ -148,18 +152,31 @@ def audit_tree(tree: str, available_covers: Set[str]) -> List[str]:
         return [f'cannot read the staged tables: {err!r}']
     problems += check_tables(tables)
     on_disk = _walk_generated(tree)
-    rendered = render_site(tables, meta['render'])
-    expected_md = set(rendered)
     actual_md = {p for p in on_disk if p.endswith('.md')}
-    if expected_md != actual_md:
-        problems.append(f'markdown files differ: missing {sorted(expected_md - actual_md)[:5]}, '
-                        f'unexpected {sorted(actual_md - expected_md)[:5]}')
-    for path in sorted(expected_md & actual_md):
-        with open(on_disk[path], 'r', encoding='utf-8') as f:
-            if f.read() != rendered[path]:
+    if meta['render'].get('render_version', 1) != RENDER_VERSION:
+        # pages of an older shape cannot be reproduced by this code; the tables are the resume state, and the next
+        # run rewrites the pages
+        logging.info(f'The pages of this commit are render version {meta["render"].get("render_version", 1)}, '
+                     f'not {RENDER_VERSION}: tables, hashes and covers are checked, pages are not compared.')
+    else:
+        rendered = render_site(tables, meta['render'])
+        expected_md = set(rendered)
+        if expected_md != actual_md:
+            problems.append(f'markdown files differ: missing {sorted(expected_md - actual_md)[:5]}, '
+                            f'unexpected {sorted(actual_md - expected_md)[:5]}')
+        for path in sorted(expected_md & actual_md):
+            with open(on_disk[path], 'r', encoding='utf-8') as f:
+                text = f.read()
+            if text != rendered[path]:
                 problems.append(f'{path} is not what the tables render to')
-                if len(problems) > _MAX_PROBLEMS:
-                    return problems
+            # the hub resolves no relative link and no image relative to the file, so none may appear
+            for match in _LINK_TARGET.finditer(text):
+                target = match.group(1) if match.group(1) is not None else match.group(2)
+                if not re.match(r'^https?://', target):
+                    problems.append(f'{path}: link target {target[:60]!r} is not an absolute http(s) URL')
+                    break
+            if len(problems) > _MAX_PROBLEMS:
+                return problems
     if meta['counts'] != json.loads(json.dumps(summarize(tables))):
         problems.append('meta.json counts do not match the tables')
     listed = meta['files']

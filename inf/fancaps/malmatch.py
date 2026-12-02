@@ -33,6 +33,7 @@ Configuration is read from the environment so that no site, model name or key li
 Run it with ``python -m inf.fancaps.malmatch``.
 """
 import datetime
+import json
 import os
 import sys
 import time
@@ -54,6 +55,7 @@ from .mal.llm import LlmClient
 from .mal.matcher import match_show
 from .mal.net import COUNTERS
 from .mal.remote import RemoteRepo
+from .mal.render import RENDER_VERSION
 from .mal.snapshot import build_snapshot
 from .mal.sources import Sources
 from .mal.tables import PIPELINE_VERSION, Store, Tables, bangumi_row, episode_rows, mal_records, referenced_ids
@@ -180,6 +182,11 @@ def sync(repository: str, source_repository: str, workers: int, deploy_span: flo
         logging.info(f'Starting from {len(store.bangumi):,} recorded shows.')
         tree = os.path.join(work, 'tree')
         os.makedirs(tree, exist_ok=True)
+        identity = dict(repository=repository, endpoint=remote.client.endpoint, render_version=RENDER_VERSION)
+        previous = {}
+        if os.path.exists(os.path.join(state_dir, 'meta.json')):
+            with open(os.path.join(state_dir, 'meta.json'), 'r') as f:
+                previous = json.load(f).get('render', {})
         covers = CoverStore(tree, remote.paths('covers/'))
 
         todo = plan_work(shows, store, recheck_days, full_recheck_days, only)
@@ -192,7 +199,13 @@ def sync(repository: str, source_repository: str, workers: int, deploy_span: flo
         logging.info(f'{len(todo):,} shows to match: {reasons}')
 
         batch = {'shows': 0, 'by_status': {}}
-        state = {'dirty': False, 'last_deploy': time.time(), 'snapshot': None}
+        # the pages of a commit are rendered for one repository on one hub; when either or the page shape
+        # changed, every page is rewritten even if no show needs matching
+        stale = bool(previous) and any(previous.get(k, 1 if k == 'render_version' else None) != v
+                                       for k, v in identity.items())
+        if stale:
+            logging.info(f'The pages on the hub were rendered for {previous}, now {identity}: rewriting them.')
+        state = {'dirty': stale, 'last_deploy': time.time(), 'snapshot': None}
 
         def work_one(show: dict, h: str) -> dict:
             outcome = match_show(sources, client, show)
@@ -224,8 +237,8 @@ def sync(repository: str, source_repository: str, workers: int, deploy_span: flo
             state['dirty'] = True
 
         def deploy(reason: str):
-            render_meta = dict(generated_at=_now(), repository=repository, source_repo=source_repository,
-                               source_revision=revision, source_shows=len(shows))
+            render_meta = dict(generated_at=_now(), source_repo=source_repository, source_revision=revision,
+                               source_shows=len(shows), **identity)
             cover_files = covers.local_files()
             snapshot = build_snapshot(store, tree, render_meta, cover_files, covers.remote_paths)
             problems = audit_tree(tree, covers.remote_paths | set(cover_files))

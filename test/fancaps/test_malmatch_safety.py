@@ -10,7 +10,7 @@ from inf.fancaps.mal.safety import (host_in, is_http_url, is_text_response, publ
                                     safe_link_target)
 from inf.fancaps.mal.sources import Sources
 from inf.fancaps.mal.tables import Store
-from test.fancaps.test_malmatch_pages import _anime, _show
+from test.fancaps.test_malmatch_pages import RENDER_META, _anime, _show
 
 
 @pytest.mark.unittest
@@ -141,7 +141,7 @@ class TestPublishedLinks:
         store.put_show(*_show(10, 'Show', ['exact'], [1]))
         store.put_anime(_anime(1, 'A', mal_url='javascript:alert(1)', cover_path='covers/000/1.jpg'), [])
         tables = store.tables()
-        page = render_show(tables.bangumi[0], Index(tables))
+        page = render_show(tables.bangumi[0], Index(tables, RENDER_META))
         assert 'javascript:' not in page
 
     def test_the_audit_rejects_urls_that_do_not_belong(self):

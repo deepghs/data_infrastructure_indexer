@@ -3,14 +3,19 @@
 Every function here is a pure function of the tables and of ``meta`` (the timestamp and source revision), so
 that a commit can be audited by rendering again from the parquet files it contains and comparing bytes.
 """
-import posixpath
 import re
 from collections import Counter
 from typing import Dict, List, Optional
 
+from hfutils.repository.url import hf_hub_repo_file_url
+from huggingface_hub import hf_hub_url
+
 from .safety import safe_link_target
 from .tables import EVIDENCE, STATUS_ORDER, Tables
 
+#: Bumped when the pages change shape, so a run rewrites every page of an older render.
+RENDER_VERSION = 2
+REVISION = 'main'
 LATEST_SHOWS = 30
 SHOWS_PER_PAGE = 100
 ATTENTION_MAX = 500
@@ -38,11 +43,6 @@ def show_path(bangumi_id: int) -> str:
 
 def page_path(number: int) -> str:
     return f'shows/pages/{number:04d}.md'
-
-
-def rel(src: str, dst: str) -> str:
-    """Relative link from the file ``src`` to ``dst`` (both repository paths)."""
-    return posixpath.relpath(dst, posixpath.dirname(src) or '.')
 
 
 def esc(text: Optional[str]) -> str:
@@ -74,10 +74,10 @@ def anime_facts(row: dict) -> str:
     return ' · '.join(b for b in bits if b)
 
 
-def cover_img(row: Optional[dict], src: str, width: int) -> str:
+def cover_img(row: Optional[dict], index: 'Index', width: int) -> str:
     if not row or not row.get('cover_path'):
         return ''
-    img = f'<img src="{rel(src, row["cover_path"])}" width="{width}" alt="cover of MAL {row["mal_id"]}">'
+    img = f'<img src="{index.raw(row["cover_path"])}" width="{width}" alt="cover of MAL {row["mal_id"]}">'
     target = safe_link_target(row['mal_url'])
     return f'<a href="{target}">{img}</a>' if target else img
 
@@ -91,7 +91,8 @@ def mal_episode_url(anime: dict, episode: Optional[dict], number: int) -> str:
 class Index:
     """Lookups over the tables, built once per render."""
 
-    def __init__(self, tables: Tables):
+    def __init__(self, tables: Tables, meta: dict):
+        self.meta = meta
         self.anime = {r['mal_id']: r for r in tables.mal_anime}
         self.mal_ep = {(r['mal_anime_id'], r['mal_episode_id']): r for r in tables.mal_episodes}
         self.episodes: Dict[int, List[dict]] = {}
@@ -99,6 +100,18 @@ class Index:
             self.episodes.setdefault(row['fancaps_bangumi_id'], []).append(row)
         for rows in self.episodes.values():
             rows.sort(key=lambda r: r['position'])
+
+    # Every link in a page is absolute. The hub's renderer leaves relative links alone (the browser then resolves
+    # them against the address of the single-page app, which leads nowhere) and resolves images against the
+    # repository root instead of the file, so no relative form works there.
+    def page(self, path: str) -> str:
+        """The viewer page of a file of the repository, built by hfutils from the endpoint in use."""
+        return hf_hub_repo_file_url(self.meta['repository'], path, 'dataset', REVISION, endpoint=self.meta['endpoint'])
+
+    def raw(self, path: str) -> str:
+        """The raw bytes of a file of the repository (for images)."""
+        return hf_hub_url(self.meta['repository'], path, repo_type='dataset', revision=REVISION,
+                          endpoint=self.meta['endpoint'])
 
 
 # --- one row per show --------------------------------------------------------------------------------
@@ -118,9 +131,9 @@ def _mal_cell(b: dict, index: Index, limit: int = 3) -> str:
     return prefix + '<br>'.join(lines)
 
 
-def _show_cover(b: dict, index: Index, src: str, width: int = _COVER_WIDTH) -> str:
+def _show_cover(b: dict, index: Index, width: int = _COVER_WIDTH) -> str:
     for mal_id in b['mal_ids'] or b['candidate_mal_ids']:
-        html = cover_img(index.anime[mal_id], src, width)
+        html = cover_img(index.anime[mal_id], index, width)
         if html:
             return html
     return ''
@@ -132,14 +145,14 @@ def _episodes_cell(b: dict, index: Index) -> str:
     return f'{b["fancaps_episode_count"]} / {mal if mal is not None else "?"}'
 
 
-def show_row(b: dict, index: Index, src: str) -> str:
+def show_row(b: dict, index: Index) -> str:
     cells = [
-        _show_cover(b, index, src),
+        _show_cover(b, index),
         f'{link(b["fancaps_title"], b["fancaps_url"])}<br><sub>Fancaps {b["fancaps_bangumi_id"]}</sub>',
         _mal_cell(b, index),
         _episodes_cell(b, index),
         STATUS_LABEL[b['status']],
-        link('details', rel(src, show_path(b['fancaps_bangumi_id']))),
+        link('details', index.page(show_path(b['fancaps_bangumi_id']))),
     ]
     return '| ' + ' | '.join(cells) + ' |'
 
@@ -173,7 +186,6 @@ def _pct(part: int, whole: int) -> str:
 # --- pages -------------------------------------------------------------------------------------------
 def render_root(tables: Tables, index: Index, meta: dict) -> str:
     s = summarize(tables)
-    src = 'README.md'
     lines = [
         '---', 'license: other', 'language:', '- en', '- ja', 'tags:', '- anime', '- myanimelist', '- fancaps',
         '- entity-matching', 'size_categories:', f'- {_size_tag(s["episodes"])}', 'source_datasets:',
@@ -201,14 +213,14 @@ def render_root(tables: Tables, index: Index, meta: dict) -> str:
         '',
         '## Latest shows', '',
         f'The {min(LATEST_SHOWS, s["shows"])} newest shows by Fancaps id. Every show, with every episode, is '
-        f'under [all shows](shows/README.md); the ones still waiting for a proof are under '
-        f'[needs attention](attention/README.md).', '',
+        f'under [all shows]({index.page("shows/README.md")}); the ones still waiting for a proof are under '
+        f'[needs attention]({index.page("attention/README.md")}).', '',
     ] + SHOW_TABLE_HEAD
     for b in tables.bangumi[:LATEST_SHOWS]:
-        lines.append(show_row(b, index, src))
+        lines.append(show_row(b, index))
     lines += ['', '## Browse', '',
-              '- [All shows](shows/README.md), newest first, a hundred to a page',
-              '- [Needs attention](attention/README.md): partial, unresolved and not-on-MAL shows', '',
+              f'- [All shows]({index.page("shows/README.md")}), newest first, a hundred to a page',
+              f'- [Needs attention]({index.page("attention/README.md")}): partial, unresolved and not-on-MAL shows', '',
               '## Tables', '',
               '| file | one row per | key columns |', '|:--|:--|:--|',
               '| `bangumi.parquet` | Fancaps show | `fancaps_bangumi_id`, `status`, `mal_ids`, `candidate_mal_ids` |',
@@ -254,9 +266,8 @@ def render_root(tables: Tables, index: Index, meta: dict) -> str:
 
 
 def render_show(b: dict, index: Index) -> str:
-    src = show_path(b['fancaps_bangumi_id'])
     lines = [f'# {esc(b["fancaps_title"])}', '',
-             f'[⬅ all shows]({rel(src, "shows/README.md")}) · [dataset card]({rel(src, "README.md")}) · '
+             f'[⬅ all shows]({index.page("shows/README.md")}) · [dataset card]({index.page("README.md")}) · '
              f'[Fancaps]({b["fancaps_url"]})', '',
              f'**{STATUS_LABEL[b["status"]]}** · {b["fancaps_episode_count"]} episodes on Fancaps '
              f'({b["fancaps_image_count"]:,} screenshots) · {b["exact_episodes"]} exact, '
@@ -271,7 +282,7 @@ def render_show(b: dict, index: Index) -> str:
         for mal_id, role in entries:
             row = index.anime[mal_id]
             aired = ' → '.join(x for x in (row.get('aired_from'), row.get('aired_to')) if x)
-            lines.append(f'| {cover_img(row, src, _DETAIL_COVER_WIDTH)} | '
+            lines.append(f'| {cover_img(row, index, _DETAIL_COVER_WIDTH)} | '
                          f'{link(anime_title(row), row["mal_url"])}<br><sub>MAL {mal_id}</sub> | '
                          f'{esc(anime_facts(row))} | {esc(aired)} | {esc(row.get("status"))} | {role} |')
     else:
@@ -307,32 +318,32 @@ def render_pages(tables: Tables, index: Index) -> Dict[str, str]:
     root = 'shows/README.md'
     counts = Counter(b['status'] for b in shows)
     lines = ['# All shows', '',
-             f'[⬅ dataset card]({rel(root, "README.md")}) · [needs attention]({rel(root, "attention/README.md")})', '',
+             f'[⬅ dataset card]({index.page("README.md")}) · '
+             f'[needs attention]({index.page("attention/README.md")})', '',
              f'{len(shows):,} shows, newest first, {SHOWS_PER_PAGE} to a page. '
              + ', '.join(f'{STATUS_LABEL[s]} {counts.get(s, 0):,}' for s in STATUS_ORDER) + '.', '',
              '| page | Fancaps ids | shows |', '|--:|:--|--:|']
     for number, page in enumerate(pages, 1):
-        lines.append(f'| {link(str(number), rel(root, page_path(number)))} | '
+        lines.append(f'| {link(str(number), index.page(page_path(number)))} | '
                      f'{page[0]["fancaps_bangumi_id"]} down to {page[-1]["fancaps_bangumi_id"]} | {len(page)} |')
     files[root] = '\n'.join(lines) + '\n'
     for number, page in enumerate(pages, 1):
         src = page_path(number)
-        nav = [f'[⬅ all shows]({rel(src, root)})']
+        nav = [f'[⬅ all shows]({index.page(root)})']
         if number > 1:
-            nav.append(f'[‹ page {number - 1}]({rel(src, page_path(number - 1))})')
+            nav.append(f'[‹ page {number - 1}]({index.page(page_path(number - 1))})')
         if number < len(pages):
-            nav.append(f'[page {number + 1} ›]({rel(src, page_path(number + 1))})')
+            nav.append(f'[page {number + 1} ›]({index.page(page_path(number + 1))})')
         body = [f'# Shows, page {number} of {len(pages)}', '', ' · '.join(nav), ''] + SHOW_TABLE_HEAD
-        body += [show_row(b, index, src) for b in page]
+        body += [show_row(b, index) for b in page]
         files[src] = '\n'.join(body) + '\n'
     return files
 
 
 def render_attention(tables: Tables, index: Index) -> str:
-    src = 'attention/README.md'
     todo = [b for b in tables.bangumi if b['status'] != 'exact']
     lines = ['# Needs attention', '',
-             f'[⬅ dataset card]({rel(src, "README.md")}) · [all shows]({rel(src, "shows/README.md")})', '',
+             f'[⬅ dataset card]({index.page("README.md")}) · [all shows]({index.page("shows/README.md")})', '',
              f'{len(todo):,} shows are not fully exact. They are checked again on every run; MyAnimeList may simply '
              f'not have caught up. Newest first'
              + (f', the newest {ATTENTION_MAX} of them' if len(todo) > ATTENTION_MAX else '') + '.', '']
@@ -344,16 +355,16 @@ def render_attention(tables: Tables, index: Index) -> str:
                           if e['status'] == 'unresolved' and e.get('note'))
         why = b.get('note') or (reasons.most_common(1)[0][0] if reasons else '')
         lines.append('| ' + ' | '.join([
-            _show_cover(b, index, src),
+            _show_cover(b, index),
             f'{link(b["fancaps_title"], b["fancaps_url"])}<br><sub>Fancaps {b["fancaps_bangumi_id"]}</sub>',
             _mal_cell(b, index), f'{b["exact_episodes"]} / {b["fancaps_episode_count"]}', STATUS_LABEL[b['status']],
-            esc(why)[:160], link('details', rel(src, show_path(b['fancaps_bangumi_id'])))]) + ' |')
+            esc(why)[:160], link('details', index.page(show_path(b['fancaps_bangumi_id'])))]) + ' |')
     return '\n'.join(lines) + '\n'
 
 
 def render_site(tables: Tables, meta: dict) -> Dict[str, str]:
     """Every markdown page of the repository, as ``{path: text}``."""
-    index = Index(tables)
+    index = Index(tables, meta)
     files = {'README.md': render_root(tables, index, meta), 'attention/README.md': render_attention(tables, index)}
     files.update(render_pages(tables, index))
     for b in tables.bangumi:

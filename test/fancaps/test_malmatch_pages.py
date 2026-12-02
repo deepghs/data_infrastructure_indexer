@@ -4,7 +4,7 @@ import os
 import pytest
 
 from inf.fancaps.mal.audit import audit_tree, check_tables
-from inf.fancaps.mal.render import Index, render_site, show_path
+from inf.fancaps.mal.render import RENDER_VERSION, Index, render_site, show_path
 from inf.fancaps.mal.snapshot import build_snapshot
 from inf.fancaps.mal.tables import Store, cover_path
 
@@ -41,7 +41,8 @@ def _show(bid, title, statuses, mal_ids, candidates=(), note=None):
 
 
 RENDER_META = dict(generated_at='2026-12-01T00:00:00Z', repository='org/target', source_repo='org/source',
-                   source_revision='0123456789abcdef', source_shows=5)
+                   source_revision='0123456789abcdef', source_shows=5, endpoint='https://hub.example',
+                   render_version=RENDER_VERSION)
 
 
 @pytest.fixture()
@@ -97,7 +98,7 @@ class TestPages:
         assert 'Second' in page and 'Third' in page and 'Show \\|' not in page
 
     def test_index_knows_every_episode_in_order(self, store):
-        index = Index(store.tables())
+        index = Index(store.tables(), RENDER_META)
         assert [e['position'] for e in index.episodes[11]] == [1, 2]
 
 
@@ -209,3 +210,59 @@ class TestResume:
         assert todo[11] == 'changed on Fancaps'
         assert 10 not in todo  # exact and fresh: not matched again
         assert 12 not in todo or todo[12].startswith('unresolved')  # fresh unresolved waits for the recheck age
+
+
+@pytest.mark.unittest
+class TestAbsoluteLinks:
+    """The hub resolves no relative link and no image relative to the file, so every link must be absolute."""
+
+    def test_details_link_points_to_the_viewer_page_of_the_show_on_this_hub(self, store):
+        files = render_site(store.tables(), RENDER_META)
+        assert ('[details](https://hub.example/datasets/org/target/blob/main/shows/000/10.md)'
+                in files['README.md'])
+        assert ('[details](https://hub.example/datasets/org/target/blob/main/shows/000/11.md)'
+                in files['attention/README.md'])
+
+    def test_covers_use_the_raw_file_address(self, store):
+        files = render_site(store.tables(), RENDER_META)
+        assert 'src="https://hub.example/datasets/org/target/resolve/main/covers/000/1.jpg"' in files['README.md']
+        assert 'src="https://hub.example/datasets/org/target/resolve/main/covers/000/1.jpg"' in files[show_path(10)]
+
+    def test_navigation_links_are_absolute_too(self, store):
+        files = render_site(store.tables(), RENDER_META)
+        page = files[show_path(11)]
+        assert '[⬅ all shows](https://hub.example/datasets/org/target/blob/main/shows/README.md)' in page
+        assert 'blob/main/shows/pages/0001.md' in files['shows/README.md']
+
+    def test_no_page_contains_a_relative_target(self, store):
+        import re
+        target = re.compile(r'\]\(([^)\s]*)\)|(?:src|href)="([^"]*)"')
+        for path, text in render_site(store.tables(), RENDER_META).items():
+            for match in target.finditer(text):
+                assert (match.group(1) or match.group(2)).startswith('https://'), (path, match.group(0))
+
+    def test_the_endpoint_comes_from_the_render_meta_not_from_the_code(self, store):
+        other = dict(RENDER_META, endpoint='https://other.example', repository='org/else')
+        page = render_site(store.tables(), other)['README.md']
+        assert 'https://other.example/datasets/org/else/blob/main/shows/000/10.md' in page
+        assert 'hub.example' not in page
+
+    def test_the_audit_rejects_a_relative_link(self, staged):
+        tree, _, _ = staged
+        path = os.path.join(tree, 'README.md')
+        with open(path, 'a') as f:
+            f.write('\n[details](shows/000/10.md)\n')
+        problems = audit_tree(tree, set())
+        assert any('is not an absolute http(s) URL' in p and 'README.md' in p for p in problems)
+
+    def test_a_commit_of_an_older_page_shape_still_audits_on_its_tables(self, staged):
+        tree, _, _ = staged
+        meta_path = os.path.join(tree, 'meta.json')
+        meta = json.load(open(meta_path))
+        meta['render']['render_version'] = RENDER_VERSION - 1
+        json.dump(meta, open(meta_path, 'w'))
+        path = os.path.join(tree, 'README.md')
+        text = open(path).read().replace('https://hub.example/datasets/org/target/blob/main/', '')
+        open(path, 'w').write(text)  # pages of the old shape differ from what this code renders
+        problems = audit_tree(tree, set())
+        assert not any('README.md' in p and 'render' in p for p in problems)
