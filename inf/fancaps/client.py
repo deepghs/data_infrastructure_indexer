@@ -96,9 +96,9 @@ class Show(NamedTuple):
     slug: str
 
 
-def is_valid(text: str, must: Sequence[str] = ()) -> bool:
-    """Whether a 200 body is a complete page of the site."""
-    return MARK in text and text.rstrip().endswith('</html>') and all(m in text for m in must)
+def is_valid(text: str, must: Sequence[str] = (), mark: str = MARK) -> bool:
+    """Whether a 200 body is a complete page of the site (``mark`` is what every page of the section carries)."""
+    return mark in text and text.rstrip().endswith('</html>') and all(m in text for m in must)
 
 
 def build_ladder(wanted: Optional[Sequence[str]] = None) -> List[str]:
@@ -185,8 +185,9 @@ class Fetcher:
     """Validated GET with retry and strategy rotation on top of a :class:`Transport`."""
 
     def __init__(self, transport: Optional[Transport] = None, retries: int = 8, retry_wait: float = 0.4,
-                 max_wait: float = 20.0, max_blocked_rounds: int = 3):
+                 max_wait: float = 20.0, max_blocked_rounds: int = 3, mark: str = MARK):
         self.transport = transport or Transport()
+        self.mark = mark
         self.retries = retries
         self.retry_wait = retry_wait
         self.max_wait = max_wait
@@ -209,7 +210,7 @@ class Fetcher:
             else:
                 if status in (404, 410):
                     raise SiteGone(f'{url} -> HTTP {status}')
-                if status == 200 and is_valid(text, must):
+                if status == 200 and is_valid(text, must, self.mark):
                     with self._lock:
                         self._blocked = 0
                     return Page(text, final)
