@@ -20,6 +20,17 @@ def reference(*tables):
     return df.sort_values(by=['id'], ascending=[False])
 
 
+def legacy_write(df, path):
+    """Write ``df`` as pandas 2 did: text columns as ``object``, which parquet stores as ``string``. pandas 3
+    infers its own ``str`` dtype instead and writes ``large_string`` with other metadata, which is not the layout
+    of the published table."""
+    df = df.copy()
+    for name in df.columns:
+        if not pd.api.types.is_numeric_dtype(df[name]):
+            df[name] = df[name].astype(object)
+    df.to_parquet(path, index=False)
+
+
 @pytest.fixture()
 def small_groups(monkeypatch):
     monkeypatch.setattr(t, 'ROW_GROUP_SIZE', 50)
@@ -34,7 +45,7 @@ class TestLayout:
 
     def test_pandas_metadata_matches_what_pandas_writes(self, tmp_path):
         path = tmp_path / 'ref.parquet'
-        reference(rows_of([3, 2, 1])).to_parquet(path, index=False)
+        legacy_write(reference(rows_of([3, 2, 1])), path)
         written = pq.ParquetFile(path).schema_arrow
         assert written.equals(t.SCHEMA, check_metadata=False)
         assert pq.ParquetFile(path).schema_arrow.metadata[b'pandas'].decode().count('"name"') == 9
@@ -49,7 +60,7 @@ class TestLayout:
 class TestMerge:
     def test_result_equals_the_whole_frame_sort_and_has_the_published_physical_shape(self, tmp_path, small_groups):
         base = tmp_path / 'base.parquet'
-        reference(rows_of(range(400, 0, -2), ep=1), rows_of(range(399, 1, -2), ep=2)).to_parquet(base, index=False)
+        legacy_write(reference(rows_of(range(400, 0, -2), ep=1), rows_of(range(399, 1, -2), ep=2)), base)
         new = t.fresh_rows(pa.concat_tables([rows_of([1000, 999, 998], ep=3), rows_of([5, 201, 202, 7], ep=4)]),
                            t.scan_table(str(base)).ids)
         out = tmp_path / 'out.parquet'
@@ -67,7 +78,7 @@ class TestMerge:
 
     def test_new_rows_between_existing_batches_land_in_the_right_place(self, tmp_path, small_groups):
         base = tmp_path / 'base.parquet'
-        reference(rows_of(list(range(1000, 900, -1)))).to_parquet(base, index=False)
+        legacy_write(reference(rows_of(list(range(1000, 900, -1)))), base)
         # one id above everything, one in the middle of the base, one below everything; batches of 25 rows
         new = t.fresh_rows(rows_of([1001, 949, 3]), t.scan_table(str(base)).ids)
         out = tmp_path / 'out.parquet'
@@ -85,7 +96,7 @@ class TestMerge:
 
     def test_every_new_id_above_or_below_everything(self, tmp_path, small_groups):
         base = tmp_path / 'base.parquet'
-        reference(rows_of(range(500, 300, -1))).to_parquet(base, index=False)
+        legacy_write(reference(rows_of(range(500, 300, -1))), base)
         for ids in ([900, 800], [10, 5], [900, 400, 5]):
             out = tmp_path / f'o{ids[0]}.parquet'
             new = t.fresh_rows(rows_of(ids), t.scan_table(str(base)).ids)
@@ -101,12 +112,12 @@ class TestMerge:
 
     def test_check_table_rejects_a_wrong_count_and_a_bad_order(self, tmp_path):
         good = tmp_path / 'good.parquet'
-        reference(rows_of([3, 2, 1])).to_parquet(good, index=False)
+        legacy_write(reference(rows_of([3, 2, 1])), good)
         t.check_table(str(good), 3)
         with pytest.raises(ValueError, match='expected 4'):
             t.check_table(str(good), 4)
         bad = tmp_path / 'bad.parquet'
-        rows_of([1, 2, 3]).to_pandas().to_parquet(bad, index=False)
+        legacy_write(rows_of([1, 2, 3]).to_pandas(), bad)
         with pytest.raises(ValueError, match='descending'):
             t.check_table(str(bad), 3)
 
@@ -115,8 +126,8 @@ class TestMerge:
 class TestScan:
     def test_scan_reports_ids_counts_and_episode_descriptions(self, tmp_path, small_groups):
         path = tmp_path / 'x.parquet'
-        reference(rows_of(range(300, 200, -1), ep=1, bangumi=7, name='Alpha'),
-                  rows_of(range(100, 70, -1), ep=2, bangumi=7, name='Alpha')).to_parquet(path, index=False)
+        legacy_write(reference(rows_of(range(300, 200, -1), ep=1, bangumi=7, name='Alpha'),
+                               rows_of(range(100, 70, -1), ep=2, bangumi=7, name='Alpha')), path)
         scan = t.scan_table(str(path))
         assert scan.rows == 130 and len(scan.ids) == 130 and bool((scan.ids[1:] > scan.ids[:-1]).all())
         assert scan.episode_counts == {1: 100, 2: 30}
@@ -129,7 +140,7 @@ class TestScan:
 
     def test_duplicate_image_ids_are_an_error(self, tmp_path):
         path = tmp_path / 'dup.parquet'
-        pd.concat([rows_of([5, 4]).to_pandas(), rows_of([4, 3], ep=2).to_pandas()]).sort_values(
-            'id', ascending=False).to_parquet(path, index=False)
+        legacy_write(pd.concat([rows_of([5, 4]).to_pandas(), rows_of([4, 3], ep=2).to_pandas()]).sort_values(
+            'id', ascending=False), path)
         with pytest.raises(ValueError, match='distinct'):
             t.scan_table(str(path))

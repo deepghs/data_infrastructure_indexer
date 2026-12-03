@@ -89,7 +89,9 @@ def _drive_sync(
         repository='fake/fake',
         upload_time_span=0.01,
         deploy_span=0.0,
-        max_time_limit=60.0,
+        # no time limit: a deploy per post makes the larger cases take tens of seconds, and on a busy CI runner
+        # a limit cut the crawl short now and then; sync_mode ends the crawl after ten pages with nothing new
+        max_time_limit=None,
         sync_mode=True,
         site_username=None,
         site_apikey=None,
