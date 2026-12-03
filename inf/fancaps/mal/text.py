@@ -30,6 +30,31 @@ def base_title(title: str) -> str:
     return _SEASON_RE.sub('', title).strip() or title
 
 
+def strip_year(title: str) -> str:
+    """The title without a trailing ``(YYYY)`` tag."""
+    return re.sub(r'\s*\((?:19|20)\d\d\)\s*$', '', title or '').strip() or (title or '')
+
+
+_MARKERS = re.compile(r'\b(season\s*\d+|s\d+|\d+(?:st|nd|rd|th)\s+season|part\s*\d+|cour\s*\d+|'
+                      r'ii|iii|iv|v|vi|vii|viii|ix|x|\d+)\b', re.I)
+
+
+def season_markers(title: str) -> List[str]:
+    """The sequel markers of a title (season and part numbers, roman numerals, bare numbers), normalised.
+
+    Two titles that differ only in these ('Record of Ragnarok II' and '... III') are different works.
+    """
+    found = []
+    for m in _MARKERS.finditer(strip_year(title or '')):
+        token = re.sub(r'\s+', '', m.group(1).lower())
+        token = re.sub(r'^(season|s|part|cour)', r'\1', token)
+        token = re.sub(r'^(\d+)(st|nd|rd|th)season$', r'season\1', token)
+        token = re.sub(r'^s(\d+)$', r'season\1', token)
+        token = re.sub(r'^season0*(\d+)$', r'season\1', token)
+        found.append(token)
+    return found
+
+
 def title_year(title: str) -> Optional[int]:
     m = re.search(r'\(((?:19|20)\d\d)\)\s*$', title)
     return int(m.group(1)) if m else None

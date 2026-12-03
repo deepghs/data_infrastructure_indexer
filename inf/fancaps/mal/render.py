@@ -15,7 +15,7 @@ from .tables import EVIDENCE, STATUS_ORDER, Tables
 from .text import title_year
 
 #: Bumped when the pages change shape, so a run rewrites every page of an older render.
-RENDER_VERSION = 5
+RENDER_VERSION = 6
 REVISION = 'main'
 LATEST_SHOWS = 30
 TOP_STUDIOS = 30
@@ -336,21 +336,26 @@ def render_root(tables: Tables, index: Index, meta: dict) -> str:
               'facts: a new show often is not on MyAnimeList yet, and an airing show gets its episode list '
               'week by week. They carry `checked_at` and are rechecked by every run.', '',
               '## How an answer becomes exact', '',
-              '1. A deterministic rule decides the easy majority of shows: one MyAnimeList entry carries the title '
-              'almost verbatim and its year and episode count fit.',
+              '1. A deterministic rule decides only what is beyond doubt: exactly one MyAnimeList entry carries the '
+              'Fancaps title (up to case and punctuation), its year fits and its episode count fits exactly.',
               '2. For the rest, two independently prompted language models search and answer. They never see each '
               'other\'s answer, and each only gets the code\'s findings about its own answer to correct it once.',
               '3. Every episode mapping is checked by code: ids must come from what the judges were shown, '
               'episode numbers must exist, titled episodes must match the MyAnimeList title, specials must sit '
               'where their air date allows, and the screenshot count (Fancaps takes a frame about every two '
               'seconds, so the count is the length of the episode) must fit the MyAnimeList length.',
-              '4. An episode is `exact` only where both judges agree and the checks pass.', '',
+              '4. An episode is `exact` only where both judges agree and the checks pass.',
+              '5. What the judges cannot settle is reviewed by hand (frames of the episodes, official episode lists, '
+              'the MyAnimeList site), and so is every MAL episode that two Fancaps shows claim at once; such a claim '
+              'is never kept unchecked.', '',
               '`evidence` says what backs an exact episode beyond that agreement:', '',
               '| evidence | exact episodes | meaning |', '|:--|--:|:--|']
     meaning = {'title': 'the episode name matches the MyAnimeList title',
                'label': 'the Fancaps label number is the MyAnimeList episode number',
                'duration': 'the screenshot count matches the MyAnimeList length',
-               'consensus': 'two judges agree and the checks pass, nothing objective beyond that'}
+               'consensus': 'two judges agree and the checks pass, nothing objective beyond that',
+               'reviewed': 'reviewed by hand: frames, the official episode lists, the MyAnimeList site and the '
+                           'running times were compared'}
     for name in EVIDENCE:
         lines.append(f'| `{name}` | {s["evidence"].get(name, 0):,} | {meaning[name]} |')
     return '\n'.join(lines) + '\n'

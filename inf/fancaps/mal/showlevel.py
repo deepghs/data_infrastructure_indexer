@@ -13,7 +13,7 @@ from typing import List, Optional, Set
 
 from .llm import LlmClient, ToolBox, first_json, run_tool_calls
 from .sources import Sources
-from .text import all_titles, base_title, exact_title, similarity, title_year
+from .text import all_titles, base_title, exact_title, normalize, parse_label, similarity, strip_year, title_year
 
 SYSTEM = """You map one show from fancaps.net's ANIME section to its MyAnimeList (MAL) entry or entries.
 
@@ -64,24 +64,40 @@ def _airing(entry: dict) -> bool:
 
 
 def rule_decide(show: dict, cands: List[dict]) -> Optional[int]:
-    """The one candidate that carries the title (similarity >= 0.97), fits the year tag and the episode
-    count, and has no rival that does; None when the rule cannot be sure."""
+    """The one candidate the show is beyond doubt; None whenever anything leaves room for doubt.
+
+    A show skips the judges only when every one of these holds:
+
+    * exactly one candidate carries the Fancaps title (with or without its year tag) as its primary or English
+      title, equal after dropping case, punctuation and decoration (so 'Record of Ragnarok II' never matches
+      '... III', and a remake that shares the title leaves two candidates, hence doubt);
+    * a year tag in the Fancaps title, if any, fits the year the entry first aired;
+    * the episode count fits exactly: a finished entry has as many episodes as Fancaps lists, or Fancaps lists
+      fewer, all labelled 'Episode k' with distinct k within the entry; an airing entry is not exceeded;
+    * no other candidate carries the exact Fancaps title.
+    """
     n = len(show['episodes'])
     year = title_year(show['title'])
-    hits = []
-    for c in cands:
-        titles = all_titles(c)
-        sim = max((similarity(show['title'], t) for t in titles), default=0.0)
-        airing = _airing(c)
-        eps = c.get('episodes')
-        eps_ok = (eps is None and airing) or bool(eps and (airing or eps - 2 <= n <= eps))
-        year_ok = not year or bool(c.get('aired_from') and abs(int(c['aired_from'][:4]) - year) <= 1)
-        if sim >= 0.97 and eps_ok and year_ok:
-            hits.append(c['mal_id'])
-    if len(set(hits)) != 1:
+    wanted = {normalize(show['title']), normalize(strip_year(show['title']))} - {''}
+    hits = [c for c in cands if wanted & ({normalize(c.get('title')), normalize(c.get('english'))} - {''})]
+    if len({c['mal_id'] for c in hits}) != 1:
         return None
-    chosen = hits[0]
-    return None if better_candidate(show, [chosen], cands) is not None else chosen
+    c = hits[0]
+    if year and not (c.get('aired_from') and abs(int(c['aired_from'][:4]) - year) <= 1):
+        return None
+    eps, airing = c.get('episodes'), _airing(c)
+    if airing:
+        if eps and n > eps:
+            return None
+    else:
+        if not eps or n > eps:
+            return None
+        if n < eps:
+            labels = [parse_label(e['title']) for e in show['episodes']]
+            nums = [lab['nums'][0] for lab in labels if lab['kind'] == 'num']
+            if len(nums) != n or len(set(nums)) != n or not all(1 <= k <= eps for k in nums):
+                return None
+    return None if better_candidate(show, [c['mal_id']], cands) is not None else c['mal_id']
 
 
 def better_candidate(show: dict, ids: List[int], cands: List[dict]) -> Optional[int]:

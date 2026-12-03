@@ -1212,6 +1212,7 @@ fabric.properties
 /inf/**/*.json
 # hand reviewed verdicts of the movies MAL match are source data, see inf/fancaps/movies/review.py
 !/inf/fancaps/movies/reviewed.json
+!/inf/fancaps/mal/reviewed.json
 /inf/**/*.yaml
 /inf/**/*.yml
 /extra

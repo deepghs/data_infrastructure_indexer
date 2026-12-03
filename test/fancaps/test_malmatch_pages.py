@@ -45,8 +45,8 @@ def _show(bid, title, statuses, mal_ids, candidates=(), note=None):
         status='exact' if set(statuses) == {'exact'} else 'partial' if 'exact' in statuses else 'unresolved',
         method='rule+code', mal_ids=list(mal_ids), candidate_mal_ids=list(candidates),
         exact_episodes=statuses.count('exact'), unresolved_episodes=statuses.count('unresolved'),
-        not_on_mal_episodes=statuses.count('not_on_mal'), note=note, input_hash='h', pipeline_version=1,
-        checked_at='2026-12-01T00:00:00Z')
+        not_on_mal_episodes=statuses.count('not_on_mal'), note=note, input_hash='h', pipeline_version=2,
+        checked_at='2026-12-01T00:00:00Z', reviewed_at=None)
     return bangumi, rows
 
 

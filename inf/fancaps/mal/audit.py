@@ -96,8 +96,9 @@ def check_tables(tables: Tables) -> List[str]:
                 used_anime.add(p['anime_id'])
                 if p['anime_id'] not in anime:
                     problems.append(f'episode {r["fancaps_episode_id"]}: MAL {p["anime_id"]} is not in mal_anime')
-                if p['episode_id'] is not None and p['episode_id'] < 1:
-                    problems.append(f'episode {r["fancaps_episode_id"]}: MAL episode {p["episode_id"]} < 1')
+                # MyAnimeList itself numbers a prologue 0 now and then (Sankarea OVA), never below
+                if p['episode_id'] is not None and p['episode_id'] < 0:
+                    problems.append(f'episode {r["fancaps_episode_id"]}: MAL episode {p["episode_id"]} < 0')
                 if r['status'] == 'exact':
                     proven.add(p['anime_id'])
         if set(b['mal_ids']) != proven or len(set(b['mal_ids'])) != len(b['mal_ids']):

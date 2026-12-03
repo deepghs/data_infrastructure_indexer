@@ -58,7 +58,11 @@ from .mal.remote import RemoteRepo
 from .mal.render import RENDER_VERSION
 from .mal.snapshot import build_snapshot, drifted_pages
 from .mal.sources import Sources
-from .mal.tables import PIPELINE_VERSION, Store, Tables, bangumi_row, episode_rows, mal_records, referenced_ids
+from .mal.conflicts import resolve_conflicts
+from .mal.review import applied, load_reviews, overridden, review_for
+from .mal.review import outcome as review_outcome
+from .mal.tables import (COMPATIBLE_VERSION, PIPELINE_VERSION, Store, Tables, bangumi_row, episode_rows, mal_records,
+                         referenced_ids)
 
 DEFAULT_REPOSITORY = 'deepghs/fancaps_index_malmatch'
 DEFAULT_SOURCE = 'deepghs/fancaps_index'
@@ -93,8 +97,11 @@ def recheck_reason(prev: Optional[dict], current_hash: str, airing: bool, rechec
         return 'new'
     if prev['input_hash'] != current_hash:
         return 'changed on Fancaps'
-    if prev['pipeline_version'] != PIPELINE_VERSION:
+    version = prev['pipeline_version'] or 0
+    if version < COMPATIBLE_VERSION:
         return 'new pipeline version'
+    if (prev.get('method') or '').startswith('rule') and version < PIPELINE_VERSION:
+        return 'decided by the old, looser rule'
     age = _age_days(prev['checked_at'])
     if prev['status'] != 'exact' and age >= recheck_days:
         return f'{prev["status"]} verdict is {age:.1f} days old'
@@ -105,17 +112,33 @@ def recheck_reason(prev: Optional[dict], current_hash: str, airing: bool, rechec
     return None
 
 
+REVIEW_DUE = 'reviewed by hand'
+REVIEW_RECHECK = 'reviewed not on MAL, asked again'
+
+
 def plan_work(shows: List[dict], store: Store, recheck_days: float, full_recheck_days: float,
-              only: Optional[List[int]]) -> List[Tuple[dict, str, str]]:
-    """``[(show, reason, input_hash)]`` newest first."""
+              only: Optional[List[int]], reviews: Optional[Dict[int, dict]] = None) -> List[Tuple[dict, str, str]]:
+    """``[(show, reason, input_hash)]`` newest first.
+
+    A show reviewed by hand (see :mod:`inf.fancaps.mal.review`) takes the review instead of the judges, and is
+    not decided again, except that a review finding no MAL entry is put to the judges after ``full_recheck_days``.
+    """
     todo = []
     for show in sorted(shows, key=lambda s: s['id'], reverse=True):
         h = input_hash(show)
-        if only:
-            if show['id'] in only:
-                todo.append((show, 'requested', h))
+        if only and show['id'] not in only:
             continue
         prev = store.bangumi.get(show['id'])
+        review = review_for(reviews or {}, show)
+        if review is not None and not overridden(prev, review):
+            if not applied(prev, review) or prev['input_hash'] != h:
+                todo.append((show, REVIEW_DUE, h))
+            elif review['verdict'] == 'not_on_mal' and _age_days(prev['checked_at']) >= full_recheck_days:
+                todo.append((show, REVIEW_RECHECK, h))
+            continue
+        if only:
+            todo.append((show, 'requested', h))
+            continue
         airing = bool(prev) and any((store.anime.get(i) or {}).get('status') in _AIRING
                                     for i in prev['mal_ids'] + prev['candidate_mal_ids'])
         reason = recheck_reason(prev, h, airing, recheck_days, full_recheck_days)
@@ -191,7 +214,8 @@ def sync(repository: str, source_repository: str, workers: int, deploy_span: flo
                 previous = json.load(f).get('render', {})
         covers = CoverStore(tree, remote.paths('covers/'))
 
-        todo = plan_work(shows, store, recheck_days, full_recheck_days, only)
+        reviews = load_reviews()
+        todo = plan_work(shows, store, recheck_days, full_recheck_days, only, reviews)
         if max_shows is not None:
             todo = todo[:max_shows]
         reasons: Dict[str, int] = {}
@@ -220,8 +244,18 @@ def sync(repository: str, source_repository: str, workers: int, deploy_span: flo
             stale = True
         state = {'dirty': stale, 'last_deploy': time.time(), 'snapshot': None}
 
-        def work_one(show: dict, h: str) -> dict:
-            outcome = match_show(sources, client, show)
+        def work_one(show: dict, h: str, reason: str) -> dict:
+            review = review_for(reviews, show)
+            if reason == REVIEW_DUE and review is not None:
+                outcome = review_outcome(show, review)
+            else:
+                outcome = match_show(sources, client, show)
+                if reason == REVIEW_RECHECK and review is not None:
+                    if outcome['status'] == 'exact':  # MyAnimeList added the show since the review
+                        outcome['note'] = (f'MyAnimeList added the show after the review of {review["reviewed_at"]}; '
+                                           f'{outcome.get("note") or ""}').strip('; ')
+                    else:  # the review stands; asked again after the next interval
+                        outcome = review_outcome(show, review)
             records = {}
             # a candidate is only a hint: one that cannot be read is dropped, while an unreadable entry that an
             # exact episode points to fails the show (it is not recorded and is tried again next run)
@@ -253,6 +287,10 @@ def sync(repository: str, source_repository: str, workers: int, deploy_span: flo
             render_meta = dict(generated_at=_now(), source_repo=source_repository, source_revision=revision,
                                source_shows=len(shows), **identity)
             cover_files = covers.local_files()
+            taken = resolve_conflicts(store)
+            if taken:
+                logging.warning(f'{sum(taken.values())} episodes of {len(taken)} shows claimed MAL episodes another '
+                                f'show also claims; they are unresolved until reviewed: {sorted(taken)[:20]}')
             snapshot = build_snapshot(store, tree, render_meta, cover_files, covers.remote_paths)
             problems = audit_tree(tree, covers.remote_paths | set(cover_files))
             if problems:
@@ -329,7 +367,7 @@ def sync(repository: str, source_repository: str, workers: int, deploy_span: flo
                 if item is None:
                     return
                 show, reason, h = item
-                inflight[pool.submit(work_one, show, h)] = show
+                inflight[pool.submit(work_one, show, h, reason)] = show
 
         try:
             with ThreadPoolExecutor(workers) as pool:

@@ -18,7 +18,10 @@ import pyarrow.parquet as pq
 from .safety import MAL_HOSTS, host_in
 from .text import parse_duration
 
-PIPELINE_VERSION = 1
+#: 2: the deterministic rule was made strict; shows it decided under version 1 are decided again.
+PIPELINE_VERSION = 2
+#: Shows decided by the judges under this version or later stay valid; rule decisions need PIPELINE_VERSION.
+COMPATIBLE_VERSION = 1
 
 BANGUMI_SCHEMA = pa.schema([
     ('fancaps_bangumi_id', pa.int64()),
@@ -38,6 +41,7 @@ BANGUMI_SCHEMA = pa.schema([
     ('input_hash', pa.string()),
     ('pipeline_version', pa.int32()),
     ('checked_at', pa.string()),
+    ('reviewed_at', pa.string()),
 ])
 
 EPISODE_SCHEMA = pa.schema([
@@ -150,7 +154,7 @@ FILES = {name: f'{name}.parquet' for name in SCHEMAS}
 
 STATUS_ORDER = ('exact', 'partial', 'unresolved', 'not_on_mal')
 EPISODE_STATUSES = ('exact', 'unresolved', 'not_on_mal')
-EVIDENCE = ('title', 'label', 'duration', 'consensus')
+EVIDENCE = ('title', 'label', 'duration', 'consensus', 'reviewed')
 
 
 def show_status(episode_statuses: Iterable[str]) -> str:
@@ -237,7 +241,7 @@ def bangumi_row(show: dict, outcome: dict, input_hash: str, checked_at: str, pip
         candidate_mal_ids=list(outcome['candidate_mal_ids']),
         exact_episodes=count('exact'), unresolved_episodes=count('unresolved'),
         not_on_mal_episodes=count('not_on_mal'), note=outcome.get('note'), input_hash=input_hash,
-        pipeline_version=pipeline_version, checked_at=checked_at)
+        pipeline_version=pipeline_version, checked_at=checked_at, reviewed_at=outcome.get('reviewed_at'))
 
 
 def episode_rows(show: dict, outcome: dict) -> List[dict]:
