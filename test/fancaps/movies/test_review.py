@@ -140,3 +140,50 @@ def test_a_movie_reviewed_as_live_action_leaves_the_tables(hub, tmp_path, monkey
     assert [r['mal_id'] for r in tables.mal_anime] == [1]  # the candidate of the discarded movie is pruned
     assert '1 more were reviewed as live action' in open(os.path.join(hub.store, 'README.md')).read()
     assert G.audit_tree(hub.store, set()) == []
+
+
+@pytest.mark.unittest
+class TestStrictMovieRule:
+    def test_similar_is_not_exact(self):
+        from inf.fancaps.movies import judge as J
+        hit = raw(7, 'Puss in Boots', 2011, 90, english='Puss in Boots')
+        hit = dict(mal_id=7, title='Puss in Boots', english=None, aired_from='2011-01-01', duration_sec=5400,
+                   episodes=1)
+        assert J.rule_decide('Puss in Boots (2011)', [hit], 2700) == 7
+        assert J.rule_decide('Puss in Boots 2 (2011)', [hit], 2700) is None   # a different title
+        assert J.rule_decide('Puss in Boots (2011)', [hit], 900) is None      # the length does not fit
+        assert J.rule_decide('Puss in Boots (2011)', [hit], None) is None     # the length is unknown
+        twin = dict(hit, mal_id=8)
+        assert J.rule_decide('Puss in Boots (2011)', [hit, twin], 2700) is None
+
+    def test_old_rule_inclusions_are_due(self):
+        e = dict(title='X (2020)', verdict='include', reason='title_and_year', method='rule', mal_ids=[1],
+                 input_hash=L.input_hash('X (2020)'), pipeline_version=1, checked_at=L.now())
+        assert L.recheck_reason(e, L.input_hash('X (2020)'), 2020, 2026, 6.5, 90) == L.OLD_RULE
+        assert L.recheck_reason(dict(e, method='agent'), L.input_hash('X (2020)'), 2020, 2026, 6.5, 90) is None
+
+    def test_an_unsettled_recheck_of_an_old_rule_movie_leaves_it_open(self):
+        client = FakeClient({1: MOVIE}, {'u1': [1, 2]})
+        prev = dict(pending_entry(), verdict='include', reason='title_and_year', method='rule', mal_ids=[1],
+                    rows=2, pipeline_version=1)
+        out = IDX.process_movie(client, FakeSources([ZHA]), None, MOVIE, prev, L.OLD_RULE, L.now(),
+                                decider_for({MOVIE.title: 'pending'}), None)
+        assert out.entry['verdict'] == 'pending' and out.drop
+
+
+@pytest.mark.unittest
+def test_movies_sharing_an_entry_without_proof_are_taken_back():
+    from inf.fancaps.movies.mal.conflicts import resolve_conflicts
+    base = dict(status='exact', method='agent', evidence='consensus', length=None, duration_ratio=None, note=None,
+                candidate_mal_ids=[])
+    rows = {1: dict(base, fancaps_movie_id=1, fancaps_title='Puss In Boots', mal_ids=[2279], fancaps_image_count=2708),
+            2: dict(base, fancaps_movie_id=2, fancaps_title='Puss in Boots (1969)', mal_ids=[2279],
+                    fancaps_image_count=2400),
+            3: dict(base, fancaps_movie_id=3, fancaps_title='Akira (1988)', mal_ids=[47], fancaps_image_count=3700),
+            4: dict(base, fancaps_movie_id=4, fancaps_title='Akira', mal_ids=[47], fancaps_image_count=3690)}
+    out = resolve_conflicts(rows)
+    assert out[3]['status'] == out[4]['status'] == 'exact'          # the same film uploaded twice
+    assert out[1]['status'] == out[2]['status'] == 'unresolved'     # same title, different film (remake)
+    rows[2] = dict(rows[2], method='reviewed')
+    out = resolve_conflicts(rows)
+    assert out[2]['status'] == 'exact' and out[1]['status'] == 'unresolved'

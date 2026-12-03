@@ -22,7 +22,7 @@ from inf.fancaps.mal.llm import LlmClient, ToolBox, first_json, run_tool_calls
 from inf.fancaps.mal.matcher import UpstreamUnavailable
 from inf.fancaps.mal.showlevel import answer_ids, schema_ok
 from inf.fancaps.mal.sources import Sources
-from inf.fancaps.mal.text import all_titles, base_title, similarity
+from inf.fancaps.mal.text import all_titles, base_title, normalize, similarity
 from .site import SHOTS_PER_SECOND
 
 #: Titles at least this close to some search hit are worth a closer look; the rest are skipped unasked. A hit
@@ -35,8 +35,8 @@ RELEVANT_SIMILARITY = 0.75
 WEAK_SIMILARITY = 0.6
 #: A hit this close to the title carries it "nearly verbatim".
 RULE_SIMILARITY = 0.97
-#: The rule is trusted only when the gallery is between these fractions of the MAL length.
-RULE_RATIO = (0.25, 3.0)
+#: The rule is trusted only when the gallery is this close to the MAL length (the length must be known).
+RULE_RATIO = (0.7, 1.3)
 
 SYSTEM = """You decide whether a movie from fancaps.net's MOVIES section has a MyAnimeList (MAL) entry, and which one.
 
@@ -116,18 +116,26 @@ def relevant(title: str, entry: dict) -> bool:
 
 
 def rule_decide(title: str, cands: List[dict], images: Optional[int]) -> Optional[int]:
-    """The one hit that carries the title nearly verbatim and fits the year, when the length is plausible."""
+    """The one entry the movie is beyond doubt; None whenever anything leaves room for doubt.
+
+    Only when the title carries a year, exactly one hit has the title (without the year) as its primary or English
+    title up to case and punctuation, that hit first aired within a year of it, and the gallery is as long as the
+    MAL running time. Everything else goes to the judges.
+    """
     year = movie_year(title)
     if year is None:  # old titles carry no year; without one the title alone has fooled the rule before
         return None
-    hits = [c for c in cands if closeness(title, c) >= RULE_SIMILARITY
-            and entry_year(c) is not None and abs(entry_year(c) - year) <= 1]
-    if len(hits) != 1:
+    want = normalize(strip_year(title))
+    hits = [c for c in cands if want and want in {normalize(c.get('title')), normalize(c.get('english'))}]
+    if len({c['mal_id'] for c in hits}) != 1:
         return None
-    ratio = duration_ratio(images, hits[0])
-    if ratio is not None and not RULE_RATIO[0] <= ratio <= RULE_RATIO[1]:
+    hit = hits[0]
+    if entry_year(hit) is None or abs(entry_year(hit) - year) > 1:
         return None
-    return hits[0]['mal_id']
+    ratio = duration_ratio(images, hit)
+    if ratio is None or not RULE_RATIO[0] <= ratio <= RULE_RATIO[1]:
+        return None
+    return hit['mal_id']
 
 
 def guard(sources: Sources, title: str, ids: List[int]) -> List[str]:

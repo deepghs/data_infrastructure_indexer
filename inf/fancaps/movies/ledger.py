@@ -21,7 +21,10 @@ import datetime
 import hashlib
 from typing import Dict, Optional
 
-PIPELINE_VERSION = 1
+#: 2: the deterministic rule was made strict; movies it took in under version 1 are decided again.
+PIPELINE_VERSION = 2
+COMPATIBLE_VERSION = 1
+OLD_RULE = 'taken in by the old, looser rule'
 VERDICTS = ('include', 'skip', 'pending')
 TIME_FORMAT = '%Y-%m-%dT%H:%M:%SZ'
 #: A skipped movie this young is rechecked as often as an unsettled one; MAL lists a film a few months late.
@@ -51,8 +54,11 @@ def recheck_reason(prev: Optional[dict], current_hash: str, year: Optional[int],
         return 'new'
     if prev.get('input_hash') != current_hash:
         return 'renamed'
-    if prev.get('pipeline_version') != PIPELINE_VERSION:
+    version = prev.get('pipeline_version') or 0
+    if version < COMPATIBLE_VERSION:
         return 'new pipeline version'
+    if prev.get('method') == 'rule' and prev.get('verdict') == 'include' and version < PIPELINE_VERSION:
+        return OLD_RULE
     age = age_days(prev.get('checked_at'))
     if age is None:
         return 'never decided'

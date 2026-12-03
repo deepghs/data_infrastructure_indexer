@@ -42,7 +42,7 @@ from inf.fancaps.mal.sources import Sources
 from inf.utils.duration import duration_type
 from inf.utils.safe import configure_hf_http_backend, safe_hf_hub_download
 from .judge import decide, duration_ratio, movie_year
-from .ledger import PIPELINE_VERSION, age_days, input_hash, now, probe_due, recheck_reason, summarize
+from .ledger import OLD_RULE, PIPELINE_VERSION, age_days, input_hash, now, probe_due, recheck_reason, summarize
 from .review import applied, ledger_fields, load_reviews, review_for
 from .site import Movie, MovieClient, movie_fetcher
 from .stage import FORMAT_VERSION, audit_tree, build_tree
@@ -126,7 +126,8 @@ def process_movie(client: MovieClient, sources: Sources, llm: Optional[LlmClient
         reuse = prev if reason and reason.startswith('skip verdict of a recent') else None
         result = decider(sources, llm, movie.title, count_images, reuse)
         verdict = result['verdict']
-        if prev and prev.get('verdict') == 'include' and verdict == 'pending':
+        # a movie the old rule took in has to be confirmed now: an unsettled answer leaves it open for review
+        if prev and prev.get('verdict') == 'include' and verdict == 'pending' and reason != OLD_RULE:
             # an indecisive recheck must not undo a verdict that was settled; look again after the next interval
             entry.update(checked_at=now_stamp, note=f'recheck was not settled: {result["reason"]}'[:200])
             return Outcome(movie, entry, None, False)
@@ -147,6 +148,8 @@ def process_movie(client: MovieClient, sources: Sources, llm: Optional[LlmClient
                      and (prev.get('title'), prev.get('url')) == (movie.title, movie.url))
     entry.update(probed_at=now_stamp)
     if unchanged:
+        if entry.get('method') == 'reviewed' and entry.get('ratio') is None:
+            entry['ratio'] = ratio_for(sources, entry['mal_ids'], prev['rows'])
         return Outcome(movie, entry, None, False)
     crawled = client.crawl(movie.url)
     entry.update(pages=crawled.count.pages, last=crawled.count.last)

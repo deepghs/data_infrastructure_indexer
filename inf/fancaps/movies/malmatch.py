@@ -44,6 +44,7 @@ from inf.utils.safe import configure_hf_http_backend, safe_hf_hub_download
 from .mal.render import RENDER_VERSION
 from .mal.stage import STATE_FILES, audit_tree, build_snapshot, drifted_pages
 from .mal.tables import Store, Tables
+from .mal.conflicts import resolve_conflicts
 from .mal.verify import movie_row, needed_ids
 
 DEFAULT_REPOSITORY = 'deepghs/fancaps_anime_movies_malmatch'
@@ -165,20 +166,29 @@ def sync(repository: str, source_repository: str, source_revision: Optional[str]
             for mal_id in needed_ids(ledger[movie_id]):
                 referencing.setdefault(mal_id, []).append(movie_id)
 
-        def settle(movie_id: int) -> bool:
-            """Compute the row of a movie from the ledger and the entries held; False when an entry is missing."""
+        def ready(movie_id: int) -> bool:
             entry = ledger[movie_id]
-            if entry['verdict'] == 'include' and any(i not in store.anime for i in entry['mal_ids']):
-                return False
-            row = movie_row(movie_id, entry, store.anime)
-            changed = store.drop_movie(movie_id) if row is None else store.put_movie(row)
-            if changed:
-                state['dirty'] = True
-                state['batch'] += 1
-            return True
+            return entry['verdict'] != 'include' or all(i in store.anime for i in entry['mal_ids'])
+
+        def settle_all() -> None:
+            """Compute every row from the ledger and the entries held (a pure function of both), take back the
+            claims two movies share without proof, and record what changed."""
+            rows = {}
+            for movie_id in wanted:
+                if ready(movie_id):
+                    rows[movie_id] = movie_row(movie_id, ledger[movie_id], store.anime)
+            present = {k: v for k, v in rows.items() if v is not None}
+            present.update({k: v for k, v in store.movies.items() if k not in rows and only})
+            settled = resolve_conflicts(present)
+            for movie_id, row in rows.items():
+                changed = store.drop_movie(movie_id) if row is None else store.put_movie(settled[movie_id])
+                if changed:
+                    state['dirty'] = True
+                    state['batch'] += 1
 
         # a verdict that needs no entry, or whose entries are held, becomes a row at once
-        waiting = [i for i in wanted if not settle(i)]
+        settle_all()
+        waiting = [i for i in wanted if not ready(i)]
         missing = sorted({m for i in wanted for m in needed_ids(ledger[i]) if m not in store.anime})
         logging.info(f'{len(wanted) - len(waiting):,} movies settled from what is held; {len(waiting):,} wait for '
                      f'{len(missing):,} MyAnimeList entries.')
@@ -196,12 +206,11 @@ def sync(repository: str, source_repository: str, source_revision: Optional[str]
         def take(mal_id: int, record):
             store.put_anime(*record)
             state['dirty'] = True
-            for movie_id in referencing.get(mal_id, []):
-                settle(movie_id)
+            if referencing.get(mal_id):
+                settle_all()
 
         def deploy(reason: str):
-            for movie_id in wanted:  # rows are a pure function of the ledger and the entries; refresh them all
-                settle(movie_id)
+            settle_all()  # rows are a pure function of the ledger and the entries; refresh them all
             render_meta = dict(generated_at=_now(), source_repo=source_repository, source_revision=revision,
                                source_movies=len(ledger), discarded=discarded, **identity)
             cover_files = covers.local_files()
@@ -283,8 +292,7 @@ def sync(repository: str, source_repository: str, source_revision: Optional[str]
                                 stop, failed = True, True
                                 logging.error('The hub keeps refusing commits, stop scheduling.')
                     refill(pool)
-            for movie_id in wanted:
-                settle(movie_id)
+            settle_all()
             if state['dirty']:
                 for attempt in range(1, 4):  # the last results are only in memory: do not give up at once
                     try:
