@@ -154,3 +154,24 @@ class TestConflicts:
         store = conflict_store()
         store.bangumi[10] = dict(store.bangumi[10], method='reviewed', reviewed_at='2026-12-03')
         assert set(find_conflicts(store)) == {11}
+
+    def test_claims_taken_back_on_a_view_come_back_once_the_stale_claim_is_gone(self):
+        store = conflict_store()
+        view = store.view()
+        assert resolve_conflicts(view) == {10: 2, 11: 2}
+        assert store.bangumi[10]['status'] == 'exact' and store.episodes[10][0]['status'] == 'exact'
+        # show 11 is decided again in the same run and no longer claims the episodes of show 10
+        store.put_show(*_show(11, "Cat's Eye Season 2", ['unresolved', 'unresolved'], []))
+        assert resolve_conflicts(store.view()) == {}
+        assert store.bangumi[10]['status'] == 'exact'
+
+
+@pytest.mark.unittest
+def test_reviews_are_applied_before_the_judges_are_asked():
+    from inf.fancaps.mal.inputs import input_hash
+    fresh = show('Some New Show', 2, bid=9)
+    reviewed = show("Cat's Eye Season 2", 2, bid=3)
+    store = Store()
+    plan = plan_work([fresh, reviewed], store, 6.5, 90, None, {3: review_of(reviewed, [[[2043, 37]], [[2043, 38]]])})
+    assert [(s['id'], reason) for s, reason, _ in plan] == [(3, REVIEW_DUE), (9, 'new')]
+    assert plan[0][2] == input_hash(reviewed)

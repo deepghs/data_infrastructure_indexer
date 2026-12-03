@@ -118,7 +118,7 @@ REVIEW_RECHECK = 'reviewed not on MAL, asked again'
 
 def plan_work(shows: List[dict], store: Store, recheck_days: float, full_recheck_days: float,
               only: Optional[List[int]], reviews: Optional[Dict[int, dict]] = None) -> List[Tuple[dict, str, str]]:
-    """``[(show, reason, input_hash)]`` newest first.
+    """``[(show, reason, input_hash)]``, the shows reviewed by hand first, then newest first.
 
     A show reviewed by hand (see :mod:`inf.fancaps.mal.review`) takes the review instead of the judges, and is
     not decided again, except that a review finding no MAL entry is put to the judges after ``full_recheck_days``.
@@ -144,6 +144,8 @@ def plan_work(shows: List[dict], store: Store, recheck_days: float, full_recheck
         reason = recheck_reason(prev, h, airing, recheck_days, full_recheck_days)
         if reason:
             todo.append((show, reason, h))
+    # reviews take no time and settle claims other shows are checked against, so they go first
+    todo.sort(key=lambda t: t[1] != REVIEW_DUE)
     return todo
 
 
@@ -287,11 +289,14 @@ def sync(repository: str, source_repository: str, workers: int, deploy_span: flo
             render_meta = dict(generated_at=_now(), source_repo=source_repository, source_revision=revision,
                                source_shows=len(shows), **identity)
             cover_files = covers.local_files()
-            taken = resolve_conflicts(store)
+            # the conflict pass works on a copy: a claim taken back because another show still held a stale
+            # claim comes back at the next commit once that show has been decided again in this run
+            view = store.view()
+            taken = resolve_conflicts(view)
             if taken:
                 logging.warning(f'{sum(taken.values())} episodes of {len(taken)} shows claimed MAL episodes another '
                                 f'show also claims; they are unresolved until reviewed: {sorted(taken)[:20]}')
-            snapshot = build_snapshot(store, tree, render_meta, cover_files, covers.remote_paths)
+            snapshot = build_snapshot(view, tree, render_meta, cover_files, covers.remote_paths)
             problems = audit_tree(tree, covers.remote_paths | set(cover_files))
             if problems:
                 for problem in problems:

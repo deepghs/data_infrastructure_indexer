@@ -402,6 +402,14 @@ class Store:
             store.anime_episodes.setdefault(row['mal_anime_id'], []).append(row)
         return store
 
+    def view(self) -> 'Store':
+        """A copy to publish from: shows can be replaced in it (see :mod:`.conflicts`) without touching this
+        store, whose rows are never changed in place."""
+        view = Store()
+        view.bangumi, view.episodes = dict(self.bangumi), dict(self.episodes)
+        view.anime, view.anime_episodes = self.anime, self.anime_episodes
+        return view
+
     def put_show(self, bangumi: dict, episodes: List[dict]):
         self.bangumi[bangumi['fancaps_bangumi_id']] = bangumi
         self.episodes[bangumi['fancaps_bangumi_id']] = episodes
