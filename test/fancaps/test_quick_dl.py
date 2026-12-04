@@ -50,6 +50,7 @@ class Origin:
     def __init__(self):
         self.script = {}
         self.calls = []
+        self.urls = []
         self.by_session = {}
 
     def set(self, image_id, *outcomes):
@@ -58,6 +59,7 @@ class Origin:
     def answer(self, session_name, url):
         image_id = int(url.split('/')[-1].split('.')[0])
         self.calls.append(image_id)
+        self.urls.append(url)
         self.by_session.setdefault(session_name, []).append(image_id)
         outcomes = self.script.get(image_id)
         outcome = 'ok' if not outcomes else (outcomes.pop(0) if len(outcomes) > 1 else outcomes[0])
@@ -495,7 +497,7 @@ def world(tmp_path, monkeypatch, egress):
 
     monkeypatch.setattr(q, 'get_hf_client', lambda **kw: Client())
     monkeypatch.setattr(q, 'safe_hf_hub_download', lambda c, repo_id, repo_type, filename: w.hub[repo_id][filename])
-    monkeypatch.setattr(q, '_iter_index_batches', lambda repo, rev: iter([to_batch(w.rows)] if w.rows else []))
+    monkeypatch.setattr(q, '_iter_index_batches', lambda repo, rev, *rest: iter([to_batch(w.rows)] if w.rows else []))
     monkeypatch.setattr(q, 'safe_upload_directory_as_directory', fake_upload)
     monkeypatch.setattr(q, 'configure_hf_http_backend', lambda **kw: None)
     monkeypatch.setattr(q, 'delete_detached_cache', lambda: None)

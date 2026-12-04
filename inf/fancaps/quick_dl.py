@@ -138,9 +138,9 @@ def _volume_paths(volume_id: int) -> Tuple[str, str]:
     return rel_tar, f'{os.path.splitext(rel_tar)[0]}.json'
 
 
-def image_url(image_id: int, cache_buster: Optional[str] = None) -> str:
+def image_url(image_id: int, cache_buster: Optional[str] = None, cdn_url: str = CDN_URL) -> str:
     """The url one download uses: a random query makes the CDN answer with the original every time."""
-    return f'{CDN_URL.format(id=image_id)}?cb={cache_buster or secrets.token_hex(8)}'
+    return f'{cdn_url.format(id=image_id)}?cb={cache_buster or secrets.token_hex(8)}'
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -745,11 +745,12 @@ def _parse_id_list(path: str) -> np.ndarray:
     return np.unique(np.fromstring(text, dtype=np.int64, sep=',')) if text else np.zeros(0, dtype=np.int64)
 
 
-def _load_state(hf_client, repository: str, baseline_repository: str, glob_exist_ids_file: str):
+def _load_state(hf_client, repository: str, baseline_repository: Optional[str], glob_exist_ids_file: str):
     """
     The staging repository's state: ``(table, extra covered ids, bad ids, max volume id, baseline,
     baseline_is_new)``. The baseline is read from the repository when it holds one, and built from
-    ``baseline_repository`` otherwise; in that case the first commit has to carry it.
+    ``baseline_repository`` otherwise; in that case the first commit has to carry it. Without a baseline
+    repository (a collection nothing else stores yet) the baseline is empty and no baseline file is kept.
 
     The stored table stays an arrow table, never a list of dicts: with millions of rows, turning it into python
     objects needs more memory than a 16 GB runner has, while the arrow columns take a few GB.
@@ -759,7 +760,10 @@ def _load_state(hf_client, repository: str, baseline_repository: str, glob_exist
     max_volume_id = 0
 
     baseline_is_new = False
-    if hf_client.file_exists(repo_id=repository, repo_type='dataset', filename=glob_exist_ids_file):
+    if not baseline_repository:
+        baseline = np.zeros(0, dtype=np.int64)
+        logging.info('No baseline repository: every image the index lists is a candidate.')
+    elif hf_client.file_exists(repo_id=repository, repo_type='dataset', filename=glob_exist_ids_file):
         path = safe_hf_hub_download(hf_client, repo_id=repository, repo_type='dataset',
                                     filename=glob_exist_ids_file)
         baseline = _parse_id_list(path)
@@ -799,7 +803,8 @@ def _append_rows(staged: Optional[pa.Table], new_records: List[dict], table_colu
     return combined.take(pc.sort_indices(combined, sort_keys=[('id', 'ascending')]))
 
 
-def _iter_index_batches(src_repository: str, src_revision: str) -> Iterator[pa.RecordBatch]:
+def _iter_index_batches(src_repository: str, src_revision: str,
+                        index_file: str = 'fancaps.parquet') -> Iterator[pa.RecordBatch]:
     """
     The index's rows, every column of them, batch by batch.
 
@@ -807,10 +812,10 @@ def _iter_index_batches(src_repository: str, src_revision: str) -> Iterator[pa.R
     rather than pulled through a swarm of range requests.
     """
     hf_client = get_hf_client()
-    path = safe_hf_hub_download(hf_client, repo_id=src_repository, repo_type='dataset', filename='fancaps.parquet',
+    path = safe_hf_hub_download(hf_client, repo_id=src_repository, repo_type='dataset', filename=index_file,
                                 revision=None if (not src_revision or src_revision == 'main') else src_revision)
     pf = pq.ParquetFile(path)
-    with tqdm(total=pf.metadata.num_rows, desc='Scanning fancaps.parquet') as pg:
+    with tqdm(total=pf.metadata.num_rows, desc=f'Scanning {index_file}') as pg:
         for batch in pf.iter_batches(batch_size=500000):
             pg.update(batch.num_rows)
             yield batch
@@ -1038,7 +1043,7 @@ def write_readme(md_file: str, table: pa.Table, bad_image_ids: set, max_volume_i
 # The run
 # ---------------------------------------------------------------------------------------------------------
 
-def sync(repository: str, src_repository: str, baseline_repository: str, src_revision: str = 'main',
+def sync(repository: str, src_repository: str, baseline_repository: Optional[str], src_revision: str = 'main',
          max_time_limit: Optional[float] = 5 * 60 * 60, max_volume_files: int = 100000,
          max_volume_bytes: int = int(7.5 * 1024 ** 3), max_volume_hard_bytes: int = 9 * 1024 ** 3,
          workers_per_lane: int = 3, min_free_disk: int = 24 * 1024 ** 3, upload_time_span: float = 30,
@@ -1048,13 +1053,15 @@ def sync(repository: str, src_repository: str, baseline_repository: str, src_rev
          retries: int = 6, retry_wait: float = 2.0,
          max_failed_ratio: float = 0.3, min_attempts_for_abort: int = 20, missing_retries: int = 2,
          diagnose_attempts: int = 2, diagnose_wait: float = 2.0, dry_run: bool = False,
-         pool: Optional[EgressPool] = None):
+         pool: Optional[EgressPool] = None, cdn_url: str = CDN_URL, index_file: str = 'fancaps.parquet',
+         readme_writer: Optional[Callable[..., None]] = None):
     """
     Download the missing Fancaps originals into append-only tar volumes of the staging repository.
 
     :param repository: Staging dataset repository.
     :param src_repository: The index repository.
-    :param baseline_repository: The repository whose ids are not downloaded again.
+    :param baseline_repository: The repository whose ids are not downloaded again; ``None`` downloads every image
+        the index lists.
     :param workers_per_lane: Download threads per egress address; they share its pacer.
     :param proxy_pool: Bright Data proxy URL. Without it the run uses this host's own address.
     :param proxy_lanes: Proxy slots, each pinned to its own egress address; zero discovers how many the pool can
@@ -1070,7 +1077,11 @@ def sync(repository: str, src_repository: str, baseline_repository: str, src_rev
     :param diagnose_attempts: Slow looks, in parallel across images, at a suspect before it is recorded bad.
     :param dry_run: Download and build, but upload nothing.
     :param pool: A ready egress pool; for tests.
+    :param cdn_url: Image url of one id (``{id}``); anime episodes and movies live under different paths.
+    :param index_file: The parquet file of the index repository that lists the images.
+    :param readme_writer: Writes the README (same arguments as :func:`write_readme`, the default).
     """
+    readme_writer = readme_writer or write_readme
     start_time = time.time()
     configure_hf_http_backend()
     delete_detached_cache()
@@ -1088,7 +1099,7 @@ def sync(repository: str, src_repository: str, baseline_repository: str, src_rev
         glob_exist_ids_file=glob_exist_ids_file)
     logging.info(f'Current max volume id: {max_volume_id}.')
 
-    candidates = scan_candidates(_iter_index_batches(src_repository, src_revision), baseline, extra_covered)
+    candidates = scan_candidates(_iter_index_batches(src_repository, src_revision, index_file), baseline, extra_covered)
     if not candidates.num_rows:
         logging.info('No candidate to download, quit.')
         return
@@ -1175,7 +1186,7 @@ def sync(repository: str, src_repository: str, baseline_repository: str, src_rev
                     """One attempt: the bytes with their size, judged and decoded."""
                     generation = lane.generation
                     try:
-                        status, headers, body = lane.fetch(image_url(item['id']), timeout=60)
+                        status, headers, body = lane.fetch(image_url(item['id'], cdn_url=cdn_url), timeout=60)
                     except EgressExhausted:
                         raise
                     except Exception as net_err:
@@ -1215,7 +1226,7 @@ def sync(repository: str, src_repository: str, baseline_repository: str, src_rev
                             'id': item['id'], 'filename': filename, 'volume_file': hf_normpath(rel_tar),
                             'file_size': len(body), 'mimetype': 'image/jpeg', 'file_ext': 'jpg',
                             'width': width, 'height': height, 'md5': hashlib.md5(body).hexdigest(),
-                            'file_url': CDN_URL.format(id=item['id']),
+                            'file_url': cdn_url.format(id=item['id']),
                             **{column: item.get(column) for column in index_columns},
                         })
                         if not sealed[0]:
@@ -1463,10 +1474,10 @@ def sync(repository: str, src_repository: str, baseline_repository: str, src_rev
             if baseline_is_new:
                 with open(os.path.join(upload_dir, glob_exist_ids_file), 'w') as f:
                     json.dump(baseline.tolist(), f, separators=(',', ':'))
-            write_readme(os.path.join(upload_dir, 'README.md'), table=staged, bad_image_ids=bad_image_ids,
-                         max_volume_id=max_volume_id, src_repository=src_repository, repository=repository,
-                         baseline_repository=baseline_repository, baseline=baseline,
-                         glob_exist_ids_file=glob_exist_ids_file)
+            readme_writer(os.path.join(upload_dir, 'README.md'), table=staged, bad_image_ids=bad_image_ids,
+                          max_volume_id=max_volume_id, src_repository=src_repository, repository=repository,
+                          baseline_repository=baseline_repository, baseline=baseline,
+                          glob_exist_ids_file=glob_exist_ids_file)
 
             actual_bytes = os.path.getsize(tar_file)
             if dry_run:
@@ -1505,6 +1516,67 @@ def sync(repository: str, src_repository: str, baseline_repository: str, src_rev
                  f'{", run stopped early (failure threshold or retired egress)" if aborted else ""}.')
 
 
+_DOWNLOAD_OPTIONS = [
+    click.option('--src-revision', type=str, default='main', show_default=True, help='Revision of the index to read.'),
+    click.option('-t', '--max-time-limit', type=duration_type(), default='5h', show_default=True,
+                 help='Stop scheduling work after this long.'),
+    click.option('-f', '--max-volume-files', type=int, default=100000, show_default=True,
+                 help='Entries per volume. Far above what the byte budget allows, so that the bytes decide.'),
+    click.option('-B', '--max-volume-bytes', type=int, default=int(7.5 * 1024 ** 3), show_default=True,
+                 help='Approximate byte budget of a volume: the aim is 5 to 10 GB per tar. A last volume that cannot '
+                      'be filled is published with whatever there is.'),
+    click.option('-H', '--max-volume-hard-bytes', type=int, default=9 * 1024 ** 3, show_default=True,
+                 help='Ceiling on the payload bytes written into one tar; crossing it seals the volume. Kept below '
+                      '10 GB (decimal) once the tar headers and the requests still in flight are added.'),
+    click.option('-p', '--proxy-pool', type=str, envvar='PP_FC', default=None,
+                 help='Bright Data proxy URL (scheme://user:password@host:port). Every slot gets its own pinned '
+                      'session. Without it the run uses this host\'s own address.'),
+    click.option('-l', '--proxy-lanes', type=int, default=0, show_default=True,
+                 help='Proxy slots, each on its own egress address. Zero discovers how many addresses the pool can '
+                      'give (up to --max-lanes) and keeps a fifth of them free when the pool runs out, so a replaced '
+                      'pool needs no change here.'),
+    click.option('--max-lanes', type=int, default=64, show_default=True,
+                 help='Ceiling on the slots discovered when --proxy-lanes is zero.'),
+    click.option('--direct/--no-direct', default=None,
+                 help='Use this host\'s own address as a slot too. Default: only when there is no proxy.'),
+    click.option('-w', '--workers-per-lane', type=int, default=3, show_default=True,
+                 help='Download threads per egress address; they share its pacer.'),
+    click.option('-R', '--rate-per-ip', type=float, default=2.5, show_default=True,
+                 help='Requests per second one egress address may carry. Four a second trips Cloudflare error 1015, '
+                      'which blocks the address for an hour; three were served for as long as it was measured.'),
+    click.option('--plan-margin', type=float, default=1.2, show_default=True,
+                 help='Plan this many times the byte budget per volume. The volume is sealed when the bytes written '
+                      'reach the budget and topped up when they fall short, so its size does not depend on how well '
+                      'the image size was guessed.'),
+    click.option('--max-retired', type=int, default=None,
+                 help='Addresses retired by the CDN after which the run stops (default: half the slots plus one).'),
+    click.option('-d', '--min-free-disk', type=int, default=24 * 1024 ** 3, show_default=True,
+                 help='Stop before a new volume when free disk falls below this many bytes.'),
+    click.option('-u', '--upload-time-span', type=duration_type(), default=30, show_default=True,
+                 help='Minimum interval between upload commits.'),
+    click.option('-V', '--max-volumes', type=int, default=None, help='Stop after this many volumes (smoke runs).'),
+    click.option('-c', '--retries', type=int, default=6, show_default=True, help='Attempts per image.'),
+    click.option('-C', '--retry-wait', type=duration_type(), default=2.0, show_default=True,
+                 help='Base backoff between attempts.'),
+    click.option('--max-failed-ratio', type=float, default=0.3, show_default=True,
+                 help='A volume failing at this fraction is not published.'),
+    click.option('--missing-retries', type=int, default=2, show_default=True,
+                 help='Answers of 404/410 before an image becomes a suspect; they are taken back to back.'),
+    click.option('--diagnose-attempts', type=int, default=2, show_default=True,
+                 help='Slow looks at a suspect, before it is recorded bad.'),
+    click.option('--diagnose-wait', type=duration_type(), default=2.0, show_default=True,
+                 help='Seconds before each slow look.'),
+    click.option('--dry-run', is_flag=True, default=False, help='Download and build volumes, upload nothing.'),
+]
+
+
+def download_options(f):
+    """The options every Fancaps staging download shares; the repository options differ per collection."""
+    for option in reversed(_DOWNLOAD_OPTIONS):
+        f = option(f)
+    return f
+
+
 @click.command(
     context_settings={'help_option_names': ['-h', '--help']},
     help='Download the Fancaps originals that the index lists and the baseline repository lacks into hfutils-indexed '
@@ -1517,56 +1589,7 @@ def sync(repository: str, src_repository: str, baseline_repository: str, src_rev
 @click.option('-b', '--baseline-repository', type=str, envvar='REMOTE_REPOSITORY_FC_FULL',
               default='deepghs/fancaps_full', show_default=True,
               help='Repository whose ids (and bad ids) are not downloaded again.')
-@click.option('--src-revision', type=str, default='main', show_default=True, help='Revision of the index to read.')
-@click.option('-t', '--max-time-limit', type=duration_type(), default='5h', show_default=True,
-              help='Stop scheduling work after this long.')
-@click.option('-f', '--max-volume-files', type=int, default=100000, show_default=True,
-              help='Entries per volume. Far above what the byte budget allows, so that the bytes decide.')
-@click.option('-B', '--max-volume-bytes', type=int, default=int(7.5 * 1024 ** 3), show_default=True,
-              help='Approximate byte budget of a volume: the aim is 5 to 10 GB per tar. A last volume that cannot '
-                   'be filled is published with whatever there is.')
-@click.option('-H', '--max-volume-hard-bytes', type=int, default=9 * 1024 ** 3, show_default=True,
-              help='Ceiling on the payload bytes written into one tar; crossing it seals the volume. Kept below '
-                   '10 GB (decimal) once the tar headers and the requests still in flight are added.')
-@click.option('-p', '--proxy-pool', type=str, envvar='PP_FC', default=None,
-              help='Bright Data proxy URL (scheme://user:password@host:port). Every slot gets its own pinned session. '
-                   'Without it the run uses this host\'s own address.')
-@click.option('-l', '--proxy-lanes', type=int, default=0, show_default=True,
-              help='Proxy slots, each on its own egress address. Zero discovers how many addresses the pool can give '
-                   '(up to --max-lanes) and keeps a fifth of them free when the pool runs out, so a replaced pool '
-                   'needs no change here.')
-@click.option('--max-lanes', type=int, default=64, show_default=True,
-              help='Ceiling on the slots discovered when --proxy-lanes is zero.')
-@click.option('--direct/--no-direct', default=None,
-              help='Use this host\'s own address as a slot too. Default: only when there is no proxy.')
-@click.option('-w', '--workers-per-lane', type=int, default=3, show_default=True,
-              help='Download threads per egress address; they share its pacer.')
-@click.option('-R', '--rate-per-ip', type=float, default=2.5, show_default=True,
-              help='Requests per second one egress address may carry. Four a second trips Cloudflare error 1015, '
-                   'which blocks the address for an hour; three were served for as long as it was measured.')
-@click.option('--plan-margin', type=float, default=1.2, show_default=True,
-              help='Plan this many times the byte budget per volume. The volume is sealed when the bytes written reach '
-                   'the budget and topped up when they fall short, so its size does not depend on how well the image '
-                   'size was guessed.')
-@click.option('--max-retired', type=int, default=None,
-              help='Addresses retired by the CDN after which the run stops (default: half the slots plus one).')
-@click.option('-d', '--min-free-disk', type=int, default=24 * 1024 ** 3, show_default=True,
-              help='Stop before a new volume when free disk falls below this many bytes.')
-@click.option('-u', '--upload-time-span', type=duration_type(), default=30, show_default=True,
-              help='Minimum interval between upload commits.')
-@click.option('-V', '--max-volumes', type=int, default=None, help='Stop after this many volumes (smoke runs).')
-@click.option('-c', '--retries', type=int, default=6, show_default=True, help='Attempts per image.')
-@click.option('-C', '--retry-wait', type=duration_type(), default=2.0, show_default=True,
-              help='Base backoff between attempts.')
-@click.option('--max-failed-ratio', type=float, default=0.3, show_default=True,
-              help='A volume failing at this fraction is not published.')
-@click.option('--missing-retries', type=int, default=2, show_default=True,
-              help='Answers of 404/410 before an image becomes a suspect; they are taken back to back.')
-@click.option('--diagnose-attempts', type=int, default=2, show_default=True,
-              help='Slow looks at a suspect, before it is recorded bad.')
-@click.option('--diagnose-wait', type=duration_type(), default=2.0, show_default=True,
-              help='Seconds before each slow look.')
-@click.option('--dry-run', is_flag=True, default=False, help='Download and build volumes, upload nothing.')
+@download_options
 def cli(repository: str, src_repository: str, baseline_repository: str, src_revision: str,
         max_time_limit: Optional[float], max_volume_files: int, max_volume_bytes: int, max_volume_hard_bytes: int,
         proxy_pool: Optional[str], proxy_lanes: int, max_lanes: int, direct: Optional[bool], workers_per_lane: int,
