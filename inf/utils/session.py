@@ -10,6 +10,8 @@ from random_user_agent.user_agent import UserAgent
 from requests.adapters import HTTPAdapter, Retry
 from requests.exceptions import RequestException, TooManyRedirects
 
+from .redact import install_log_redaction, redact_secrets
+
 DEFAULT_TIMEOUT = 60  # seconds
 
 #: Network errors worth retrying. ``curl_cffi`` sessions are drop-in for ``requests`` at the
@@ -35,6 +37,9 @@ try:
     _RETRYABLE_REQUEST_ERRORS = _RETRYABLE_REQUEST_ERRORS + (_httpx.TransportError,)
 except ImportError:  # pragma: no cover - httpx is optional here
     pass
+
+# every job imports this module: from here on no log line carries a credential (see inf.utils.redact)
+install_log_redaction()
 
 #: Public alias for callers that need to catch a request failure from either transport. Use
 #: this rather than ``requests.RequestException`` anywhere a curl_cffi session might be passed
@@ -179,6 +184,27 @@ def srequest(session: Union[requests.Session, List[requests.Session]], method, u
     :returns: The response from the request.
     :rtype: requests.Response
     """
+    try:
+        return _srequest(session, method, url, max_retries=max_retries, sleep_time=sleep_time,
+                         raise_for_status=raise_for_status, **kwargs)
+    except _RETRYABLE_REQUEST_ERRORS as err:
+        raise _scrubbed(err)
+
+
+def _scrubbed(err: BaseException) -> BaseException:
+    """
+    The same exception with credentials taken out of its message and its chain cut, so that neither a log line
+    nor a traceback shows the request url's secrets. Type and attributes (``response`` among them) are kept, so
+    callers that catch it and read the status code are unaffected.
+    """
+    err.args = (redact_secrets(str(err)),)
+    err.__cause__ = None
+    err.__suppress_context__ = True
+    return err
+
+
+def _srequest(session, method, url, *, max_retries: int, sleep_time: float, raise_for_status: bool,
+              **kwargs) -> requests.Response:
     resp = None
     for attempt in range(max_retries):
         current_sleep_time = sleep_time * (2 ** attempt)
@@ -192,15 +218,15 @@ def srequest(session: Union[requests.Session, List[requests.Session]], method, u
             raise
         except _RETRYABLE_REQUEST_ERRORS as err:
             logging.warning(
-                f'Request error ({attempt + 1}/{max_retries}) for {method} {url!r} - {err!r}, '
-                f'sleep for {current_sleep_time:.1f}s.'
+                redact_secrets(f'Request error ({attempt + 1}/{max_retries}) for {method} {url!r} - {err!r}, '
+                               f'sleep for {current_sleep_time:.1f}s.')
             )
             time.sleep(current_sleep_time)
         else:
             if resp.status_code // 100 == 5:
                 logging.warning(
-                    f'Request HTTP error ({attempt + 1}/{max_retries}) for {method} {url!r} - '
-                    f'{resp!r}, sleep for {current_sleep_time:.1f}s.'
+                    redact_secrets(f'Request HTTP error ({attempt + 1}/{max_retries}) for {method} {url!r} - '
+                                   f'{resp!r}, sleep for {current_sleep_time:.1f}s.')
                 )
                 time.sleep(current_sleep_time)
             else:
