@@ -22,9 +22,10 @@ SENSITIVE_PARAMS = ('api_key', 'api-key', 'apikey', 'access_token', 'token', 'pa
 _PATTERN = re.compile(
     r'(?i)(?<![A-Za-z0-9_-])(' + '|'.join(re.escape(p) for p in SENSITIVE_PARAMS) + r')=([^&\s\'"<>()\[\],]+)')
 
-#: ``scheme://userinfo@host``: everything from ``://`` to the last ``@`` before the host's end, the way urllib.parse
-#: splits it, so a password holding ``:`` or ``@`` is still covered whole.
-_USERINFO = re.compile(r'(?i)\b([a-z][a-z0-9+.-]*://)[^/?#\s\'"]*@(?=[^/?#\s@\'"]*(?:[/?#\s\'"]|$))')
+#: ``scheme://userinfo@host``: everything from ``://`` to the last ``@`` before the next ``/`` or blank. Unencoded
+#: proxy passwords can hold ``:``, ``@``, ``?`` or ``#``, so this errs on the side of masking too much (a url whose
+#: query holds an ``@`` loses its host and query in the log) rather than leaving part of a password behind.
+_USERINFO = re.compile(r'(?i)\b([a-z][a-z0-9+.-]*://)[^/\s\'"]*@')
 
 
 def redact_secrets(text: str) -> str:

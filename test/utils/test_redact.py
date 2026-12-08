@@ -23,6 +23,8 @@ class TestRedactSecrets:
          'Proxy pool enabled: http://***@brd.superproxy.io:33335'),
         ('proxy http://user:pa:ss@w@rd@host.example:22225/x', 'proxy http://***@host.example:22225/x'),
         ("'https://u:p@h.example?q=1'", "'https://***@h.example?q=1'"),
+        ('http://brd-u:p?a#s@s@brd.superproxy.io:33335/ ok', 'http://***@brd.superproxy.io:33335/ ok'),
+        ('socks5://u:pa%40ss$&!*@10.0.0.1:1080', 'socks5://***@10.0.0.1:1080'),
     ])
     def test_values_are_replaced(self, text, expected):
         assert redact_secrets(text) == expected
