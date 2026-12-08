@@ -21,6 +21,8 @@ class TestRedactSecrets:
         ('API_KEY=ABC&apikey=def', 'API_KEY=***&apikey=***'),
         ('Proxy pool enabled: http://brd-customer-x-zone-y:s3cr3t@brd.superproxy.io:33335',
          'Proxy pool enabled: http://***@brd.superproxy.io:33335'),
+        ('proxy http://user:pa:ss@w@rd@host.example:22225/x', 'proxy http://***@host.example:22225/x'),
+        ("'https://u:p@h.example?q=1'", "'https://***@h.example?q=1'"),
     ])
     def test_values_are_replaced(self, text, expected):
         assert redact_secrets(text) == expected
@@ -41,6 +43,26 @@ def test_the_root_logger_redacts_every_record(caplog):
     with caplog.at_level(logging.WARNING):
         logging.warning('Request error for GET %r', URL)
     assert KEY not in caplog.text and '1234567' not in caplog.text and 'api_key=***' in caplog.text
+
+
+@pytest.mark.unittest
+def test_a_third_party_logger_is_redacted_too(caplog):
+    install_log_redaction()
+    with caplog.at_level(logging.WARNING):
+        logging.getLogger('urllib3.connectionpool').warning('Retrying %s', URL)
+    assert KEY not in caplog.text and 'api_key=***' in caplog.text
+
+
+@pytest.mark.unittest
+def test_a_logged_traceback_is_redacted(caplog):
+    install_log_redaction()
+    with caplog.at_level(logging.ERROR):
+        try:
+            raise ValueError(f'failed for {URL}')
+        except ValueError:
+            logging.getLogger('some.job').exception('request failed')
+    assert KEY not in caplog.text and 'ValueError: failed for' in caplog.text
+    assert all(r.exc_info is None for r in caplog.records)
 
 
 class _FailingSession:
